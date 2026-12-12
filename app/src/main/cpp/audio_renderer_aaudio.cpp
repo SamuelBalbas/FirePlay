@@ -3,6 +3,7 @@
 //   - Photos/Video (ct=8 AAC-ELD): decoded by Android MediaCodec, pushed to AAudio.
 
 #include "audio_renderer_aaudio.h"
+#include "buffered_audio_io.h"
 #include "stats.h"
 #include "playout.h"
 #include <ALACDecoder.h>
@@ -131,9 +132,18 @@ void write_pcm(const void *pcm, int frames, int64_t target_ns) {
             !playout::wait_audio(target_ns - lead)) return;
         if (!playout::audio_active()) return;
     }
-    const auto written = AAudioStream_write(g_stream, pcm, frames, 100 * 1000 * 1000LL);
-    if (written < 0) stats::increment(Counter::AudioWriteError);
-    else if (written < frames) stats::increment(Counter::AudioShortWrite);
+    const auto write = [pcm](int offset, int remaining) {
+        const auto *data = static_cast<const uint8_t *>(pcm) + offset * kChannels * sizeof(int16_t);
+        const auto written = AAudioStream_write(g_stream, data, remaining, 100 * 1000 * 1000LL);
+        if (written < 0) stats::increment(Counter::AudioWriteError);
+        else if (written < remaining) stats::increment(Counter::AudioShortWrite);
+        return written;
+    };
+    const auto written = target_ns
+        ? fireplay::write_buffered_pcm(frames, write, playout::audio_active, [] {
+            return playout::wait_audio(stats::monotonic_ns() + 2 * fireplay::kMs);
+        })
+        : write(0, frames);
     const auto total_written = AAudioStream_getFramesWritten(g_stream);
     const auto total_read = AAudioStream_getFramesRead(g_stream);
     stats::audio_level(total_written - total_read, AAudioStream_getXRunCount(g_stream));
@@ -256,7 +266,13 @@ void fireplay_audio_push_aac_eld(const uint8_t *encoded, int encoded_len, int64_
         stats::increment(Counter::AudioDropped);
         return;
     }
-    ssize_t idx = AMediaCodec_dequeueInputBuffer(g_aac, 10 * 1000);
+    const auto dequeue = [] { return AMediaCodec_dequeueInputBuffer(g_aac, 10 * 1000); };
+    const auto input = target_ns
+        ? fireplay::buffered_audio_input(AMEDIACODEC_INFO_TRY_AGAIN_LATER,
+                                        dequeue, playout::audio_active, playout::audio_codec_wait)
+        : std::optional<int64_t>{dequeue()};
+    if (!input) return;  // Cancellation precedes both producer and feeder joins.
+    const auto idx = *input;
     if (idx < 0) {
         stats::increment(Counter::AudioDropped);
         return;

@@ -13,6 +13,7 @@ void enqueue_video(const uint8_t *data, size_t size, MediaTime time);
 bool video_active();
 bool audio_active();
 bool wait_audio(int64_t deadline_ns);
+void audio_codec_wait();
 void audio_sample(int64_t audible_error_ns, int64_t predicted_lead_ns);
 void output(int64_t target_ns, int64_t now_ns, bool omitted);
 void video_paused();

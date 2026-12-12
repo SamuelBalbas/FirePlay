@@ -76,7 +76,7 @@ struct Histogram {
 
 struct Measurements {
     Histogram source, arrival, target;
-    uint64_t waits = 0, wait_us = 0, audio_dropped = 0;
+    uint64_t waits = 0, wait_us = 0, audio_dropped = 0, audio_codec_waits = 0;
     uint64_t video_flushed = 0, audio_flushed = 0, late = 0, omitted = 0;
     uint64_t reanchored = 0, unordered = 0, arrival_late = 0;
     int64_t arrival_late_max_us = 0;
@@ -259,6 +259,11 @@ bool wait_audio(int64_t deadline_ns) {
     return false;
 }
 
+void audio_codec_wait() {
+    std::lock_guard<std::mutex> lock(metrics_mutex);
+    ++metrics.audio_codec_waits;
+}
+
 void audio_sample(int64_t error_ns, int64_t lead_ns) {
     audio_lead_ns = lead_ns;
     audio_error_ns = error_ns;
@@ -326,7 +331,7 @@ void report(bool final) {
         " stamp_hist=%u,%u,%u,%u,%u,%u arrival_hist=%u,%u,%u,%u,%u,%u target_hist=%u,%u,%u,%u,%u,%u"
         " vb_ms=%" PRId64 " vb_bytes=%zu ab_ms=%" PRId64 " ab_bytes=%zu"
         " waits=%" PRIu64 " wait_us=%" PRIu64 " v_flush=%" PRIu64 " a_flush=%" PRIu64
-        " a_overflow=%" PRIu64 " late=%" PRIu64 " omitted=%" PRIu64
+        " a_overflow=%" PRIu64 " a_codec_wait=%" PRIu64 " late=%" PRIu64 " omitted=%" PRIu64
         " arrival_late=%" PRIu64 " arrival_late_max_us=%" PRId64
         " margin_mean_us=%" PRId64 " margin_min_us=%" PRId64 " reanchors=%" PRIu64 " unordered=%" PRIu64
         " audio_error_us=%" PRId64 " video_follow_us=%" PRId64 " av_estimate_us=%" PRId64
@@ -337,7 +342,8 @@ void report(bool final) {
         target[0], target[1], target[2], target[3], target[4], target[5],
         video.span_ns / kMs, video.bytes, audio.span_ns / kMs, audio.bytes,
         current.waits, current.wait_us, current.video_flushed, current.audio_flushed,
-        current.audio_dropped, current.late, current.omitted, current.arrival_late, current.arrival_late_max_us,
+        current.audio_dropped, current.audio_codec_waits, current.late, current.omitted,
+        current.arrival_late, current.arrival_late_max_us,
         current.margin_count ? current.margin_sum_us / static_cast<int64_t>(current.margin_count) : 0,
         current.margin_min_us, current.reanchored, current.unordered, audio_error_ns.load() / 1000,
         video_follow_ns.load() / 1000, (audio_error_ns.load() - video_follow_ns.load()) / 1000,

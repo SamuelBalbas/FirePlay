@@ -1,3 +1,4 @@
+#include "buffered_audio_io.h"
 #include "compressed_queue.h"
 #include "playout_clock.h"
 
@@ -127,6 +128,46 @@ void check_queues() {
     puts("Audio queue: never blocks UDP and discards the oldest unit on overflow");
 }
 
+void check_buffered_audio() {
+    constexpr int64_t try_again = -1;
+    unsigned dequeues = 0, waits = 0;
+    bool active = true;
+    const auto available = buffered_audio_input(try_again, [&] {
+        return ++dequeues <= 2 ? try_again : int64_t{3};
+    }, [&] { return active; }, [&] { ++waits; });
+    assert(available == 3 && waits == 2 && dequeues == 3);
+    const auto error = buffered_audio_input(try_again, [&] { ++dequeues; return -7; },
+                                            [&] { return active; }, [&] { ++waits; });
+    assert(error == -7 && waits == 2 && dequeues == 4);
+    const auto cancelled = buffered_audio_input(try_again, [&] { ++dequeues; return try_again; },
+        [&] { return active; }, [&] { ++waits; active = false; });
+    assert(!cancelled && waits == 3 && dequeues == 5);
+    puts("Buffered AAC: input timeout retries the same unit, other errors exit, cancellation stops waiting");
+
+    active = true;
+    int calls = 0, empty_writes = 0;
+    const int written = write_buffered_pcm(10, [&](int offset, int remaining) {
+        ++calls;
+        if (calls == 1) { assert(offset == 0 && remaining == 10); return 4; }
+        assert(offset == 4 && remaining == 6);
+        return calls == 2 ? 0 : remaining;
+    }, [&] { return active; }, [&] { ++empty_writes; return active; });
+    assert(written == 10 && calls == 3 && empty_writes == 1);
+    const auto stopped = write_buffered_pcm(10, [](int offset, int remaining) {
+        assert(offset == 0 && remaining == 10);
+        return 0;
+    }, [&] { return active; }, [&] {
+        if (++empty_writes == 4) active = false;
+        return active;
+    });
+    assert(stopped == 0 && empty_writes == 4);
+    const auto failure = write_buffered_pcm(10, [](int offset, int) {
+        return offset == 0 ? 2 : -1;
+    }, [] { return true; }, [] { assert(false); return false; });
+    assert(failure == 2);
+    puts("Buffered PCM: partial writes advance the frame offset; repeated zero writes and errors exit cleanly");
+}
+
 } // namespace
 
 int main() {
@@ -134,4 +175,5 @@ int main() {
     check_cadence(30);
     check_cadence(60);
     check_queues();
+    check_buffered_audio();
 }
