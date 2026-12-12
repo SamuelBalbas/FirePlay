@@ -957,7 +957,8 @@ raop_handler_setup(raop_conn_t *conn,
                 logger_log(raop->logger, LOGGER_DEBUG, "streamConnectionID (needed for AES-CTR video decryption"
                            " key and iv): %llu", stream_connection_id);
 
-                if (conn->raop_rtp_mirror && !conn->video_started) {
+                if (conn->video_started) raop_stop_media(conn, false, true);
+                if (conn->raop_rtp_mirror) {
                     raop_rtp_mirror_init_aes(conn->raop_rtp_mirror, &stream_connection_id);
                     conn->video_started = raop_rtp_mirror_start(conn->raop_rtp_mirror, &dport, raop->clientFPSdata);
                 }
@@ -1027,7 +1028,8 @@ raop_handler_setup(raop_conn_t *conn,
                     raop->callbacks.audio_get_format(raop->callbacks.cls, &ct, &spf, &usingScreen, &isMedia, &audioFormat);
                 }
 
-                if (conn->raop_rtp && !conn->audio_started) {
+                if (conn->audio_started) raop_stop_media(conn, true, false);
+                if (conn->raop_rtp) {
                     conn->audio_started = raop_rtp_start_audio(conn->raop_rtp, &remote_cport, &cport, &dport, &ct, &sr);
                 }
                 if (conn->audio_started) {

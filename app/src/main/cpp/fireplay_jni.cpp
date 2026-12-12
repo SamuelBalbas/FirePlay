@@ -42,6 +42,7 @@ namespace {
 raop_t   *g_raop = nullptr;
 dnssd_t  *g_dnssd = nullptr;
 logger_t *g_logger = nullptr;
+bool g_video_idle_reported = false;  // HTTP thread, including stream starts.
 
 void log_cb(void *, int level, const char *msg) {
     /* Map all UxPlay levels to at least INFO so logcat shows them.
@@ -85,6 +86,7 @@ void cb_media_end(void *, bool audio, bool video) {
     if (audio) fireplay_audio_shutdown();
     if (video) {
         fireplay_video_shutdown();
+        g_video_idle_reported = true;
         notify_main("onMediaIdle");
     }
 }
@@ -138,6 +140,10 @@ void cb_video_report_size(void *, float *width_source, float *height_source, flo
 void cb_mirror_video_running(void *, bool running) {
     fireplay_stats::mirroring(running);
     LOGI("mirror_video_running=%d", running);
+    if (running && g_video_idle_reported) {
+        g_video_idle_reported = false;
+        notify_main("onConnectionStart");
+    }
 }
 void cb_report_client_request(void *, char *deviceid, char *model, char *name, bool *admit) {
     LOGI("client request deviceid=%s model=%s name=%s", deviceid?deviceid:"", model?model:"", name?name:"");

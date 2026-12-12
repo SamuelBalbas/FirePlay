@@ -399,7 +399,8 @@ raop_rtp_mirror_thread(void *arg)
             switch (packet[4]) {
             case  0x00:
                 // Normal video data (VCL NAL)
-                if (!payload_size || (prepend_sps_pps && !sps_pps)) goto malformed_packet;
+                if (!payload_size) break;
+                if (prepend_sps_pps && !sps_pps) goto malformed_packet;
 
                 // Conveniently, the video data is already stamped with the remote wall clock time,
                 // so no additional clock syncing needed. The only thing odd here is that the video
