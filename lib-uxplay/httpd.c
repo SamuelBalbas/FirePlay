@@ -544,10 +544,9 @@ httpd_thread(void *arg)
                 /* this is a response from the client to a
                  * GET /event reverse HTTP request from the server */
                 if (recv_datalen && logger_debug) {
-                    buffer[recv_datalen] = '\0';
                     logger_log(httpd->logger, LOGGER_INFO, "<<<< received response from client"
                                " (reversed HTTP = \"PTTH/1.0\") connection"
-                               " on socket %d:\n%s\n", connection->socket_fd, buffer);
+                               " on socket %d:\n%.*s\n", connection->socket_fd, recv_datalen, buffer);
                 }
                 if (recv_datalen == 0) {
                     httpd_remove_connection(httpd, connection, 0);
