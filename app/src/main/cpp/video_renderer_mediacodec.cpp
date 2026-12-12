@@ -1,12 +1,9 @@
-// FirePlay video renderer: H.264 NAL → AMediaCodec → Surface.
-//
-// Key design: SPS+PPS capture is decoupled from Surface availability.
-// After reboot, video frames arrive before the Activity (and its Surface)
-// exists. We extract SPS+PPS from the first frame, buffer it, and configure
-// MediaCodec with CSD-0 when the Surface finally appears.
+// FirePlay video renderer: AVC/HEVC access units → AMediaCodec → Surface.
+// Keep parameters and the latest IDR across Surface recreation.
 
 #include "video_renderer_mediacodec.h"
 #include "stats.h"
+#include "video_idr_replay.h"
 #include "video_parameter_sets.h"
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
@@ -54,6 +51,8 @@ bool           g_started = false;
 std::thread    g_drain_thread;
 std::atomic<bool> g_drain_run{false};
 fireplay::VideoParameterSets g_parameter_sets;
+fireplay::VideoIdrReplay g_idr_replay;
+int64_t g_pts_counter = 0;
 int g_source_width = 1920;
 int g_source_height = 1080;
 constexpr int64_t kCodecRetryDelayNs = 500000000;
@@ -140,6 +139,7 @@ bool start_codec_locked(int width, int height) {
     }
     g_started = true;
     g_codec_retry_at_ns = 0;
+    g_idr_replay.codec_started();
     char *name = nullptr;
     const auto name_status = AMediaCodec_getName(g_codec, &name);
     stats::video_codec_started(name_status == AMEDIA_OK ? name : nullptr, width, height);
@@ -150,10 +150,48 @@ bool start_codec_locked(int width, int height) {
     return true;
 }
 
+enum class QueueResult { Queued, NoBuffer, TooLarge, Error };
+
+QueueResult queue_access_unit_locked(const uint8_t *data, size_t size, int64_t pts_us) {
+    const auto dequeue_start_ns = stats::monotonic_ns();
+    const auto idx = AMediaCodec_dequeueInputBuffer(g_codec, 10 * 1000);
+    stats::video_input_wait(stats::monotonic_ns() - dequeue_start_ns);
+    if (idx < 0) {
+        stats::increment(Counter::VideoNoBuffer);
+        return QueueResult::NoBuffer;
+    }
+
+    size_t capacity = 0;
+    uint8_t *buffer = AMediaCodec_getInputBuffer(g_codec, idx, &capacity);
+    if (!buffer || capacity < size) {
+        AMediaCodec_queueInputBuffer(g_codec, idx, 0, 0, 0, 0);
+        stats::increment(Counter::VideoTooLarge);
+        return QueueResult::TooLarge;
+    }
+    memcpy(buffer, data, size);
+    stats::video_submitted(pts_us, stats::monotonic_ns());
+    if (AMediaCodec_queueInputBuffer(g_codec, idx, 0, size, pts_us, 0) != AMEDIA_OK) {
+        stats::video_queue_failed(pts_us);
+        stats::increment(Counter::VideoQueueError);
+        return QueueResult::Error;
+    }
+    stats::increment(Counter::VideoQueued);
+    return QueueResult::Queued;
+}
+
+bool replay_idr_locked(bool current_is_idr) {
+    return g_idr_replay.before_frame(current_is_idr, [](const uint8_t *data, size_t size, int64_t pts_us) {
+        if (queue_access_unit_locked(data, size, pts_us) != QueueResult::Queued) return false;
+        stats::increment(Counter::VideoIdrReplay);
+        return true;
+    });
+}
+
 } // namespace
 
 void fireplay_video_set_surface(void *anw) {
     std::lock_guard<std::mutex> g(g_lock);
+    if (anw && g_window != anw && g_codec) teardown_codec_locked();
     if (g_window) { ANativeWindow_release(g_window); g_window = nullptr; }
     if (anw) {
         g_window = (ANativeWindow *)anw;
@@ -161,8 +199,9 @@ void fireplay_video_set_surface(void *anw) {
         LOGI("surface set %dx%d", ANativeWindow_getWidth(g_window),
              ANativeWindow_getHeight(g_window));
         // If we have buffered SPS+PPS but no codec yet, start now.
-        if (!g_codec && !g_parameter_sets.csd().empty()) {
-            start_codec_locked(g_source_width, g_source_height);
+        if (!g_codec && !g_parameter_sets.csd().empty() &&
+            start_codec_locked(g_source_width, g_source_height)) {
+            replay_idr_locked(false);
         }
     } else {
         teardown_codec_locked();
@@ -184,6 +223,7 @@ void fireplay_video_set_codec(int is_h265) {
     teardown_codec_locked();
     g_is_h265 = (bool)is_h265;
     g_parameter_sets.clear();
+    g_idr_replay.clear();
     LOGI("codec=%s", g_is_h265 ? "h265" : "h264");
 }
 
@@ -199,6 +239,8 @@ void fireplay_video_push_nal(const uint8_t *data, int len, uint64_t pts_ntp) {
     // gets them in-band. The separate cache is for the next codec start.
     const bool idr = g_parameter_sets.observe(data, len, g_is_h265);
     stats::video_arrived(arrival_ns, arrival_realtime_ns, pts_ntp, idr);
+    const int64_t idr_pts_us = idr ? g_pts_counter++ * 33333LL : 0;
+    if (idr) g_idr_replay.remember(data, len, idr_pts_us);
 
     if (!g_window) {
         stats::increment(Counter::VideoNoSurface);
@@ -214,34 +256,17 @@ void fireplay_video_push_nal(const uint8_t *data, int len, uint64_t pts_ntp) {
 
     static int n = 0, queued = 0, drop_in = 0;
     n++;
-    static int64_t pts_counter = 0;
-    int64_t pts_us = pts_counter++ * 33333LL;
-
-    const auto dequeue_start_ns = stats::monotonic_ns();
-    ssize_t idx = AMediaCodec_dequeueInputBuffer(g_codec, 10 * 1000);
-    stats::video_input_wait(stats::monotonic_ns() - dequeue_start_ns);
-    if (idx < 0) {
-        drop_in++;
-        stats::increment(g_started ? Counter::VideoNoBuffer : Counter::VideoCodecStopped);
+    const int64_t pts_us = idr ? idr_pts_us : g_pts_counter++ * 33333LL;
+    if (!replay_idr_locked(idr)) {
+        stats::increment(Counter::VideoWaitingForIdr);
+        return;
     }
-    else {
-        size_t cap = 0;
-        uint8_t *buf = AMediaCodec_getInputBuffer(g_codec, idx, &cap);
-        if (!buf || (int)cap < len) {
-            AMediaCodec_queueInputBuffer(g_codec, idx, 0, 0, 0, 0);
-            stats::increment(Counter::VideoTooLarge);
-        } else {
-            memcpy(buf, data, len);
-            stats::video_submitted(pts_us, stats::monotonic_ns());
-            const auto status = AMediaCodec_queueInputBuffer(g_codec, idx, 0, len, pts_us, 0);
-            if (status == AMEDIA_OK) {
-                stats::increment(Counter::VideoQueued);
-            } else {
-                stats::video_queue_failed(pts_us);
-                stats::increment(Counter::VideoQueueError);
-            }
-            queued++;
-        }
+    const auto result = queue_access_unit_locked(data, len, pts_us);
+    if (result == QueueResult::Queued) {
+        ++queued;
+        if (idr) g_idr_replay.idr_submitted();
+    } else if (result == QueueResult::NoBuffer) {
+        ++drop_in;
     }
     if (n <= 5 || n % 60 == 0) {
         uint8_t t = len > 4 ? data[4] & 0x1f : 0;
@@ -253,6 +278,7 @@ void fireplay_video_shutdown() {
     std::lock_guard<std::mutex> g(g_lock);
     teardown_codec_locked();
     g_parameter_sets.clear();
+    g_idr_replay.clear();
     g_source_width = 1920;
     g_source_height = 1080;
     LOGI("shutdown (codec torn down, surface retained)");

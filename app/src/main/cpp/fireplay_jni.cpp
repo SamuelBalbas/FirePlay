@@ -73,6 +73,7 @@ void cb_audio_process(void *, raop_ntp_t *, audio_decode_struct *data) {
 }
 void cb_conn_init(void *) {
     fireplay_stats::connection_opened();
+    notify_main("onConnectionStart");
 }
 void cb_conn_destroy(void *) {
     fireplay_stats::connection_closed();
@@ -137,7 +138,6 @@ void cb_video_report_size(void *, float *width_source, float *height_source, flo
 void cb_mirror_video_running(void *, bool running) {
     fireplay_stats::mirroring(running);
     LOGI("mirror_video_running=%d", running);
-    if (running) notify_main("onConnectionStart");
 }
 void cb_report_client_request(void *, char *deviceid, char *model, char *name, bool *admit) {
     LOGI("client request deviceid=%s model=%s name=%s", deviceid?deviceid:"", model?model:"", name?name:"");

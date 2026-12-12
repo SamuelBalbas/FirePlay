@@ -8,7 +8,8 @@ enum class Counter {
     VideoReceived, VideoQueued, VideoPresented, VideoNoBuffer, VideoTooLarge,
     VideoNoSurface, VideoCodecStopped, VideoQueueError, VideoRenderError,
     VideoBytes, VideoIdr, VideoNoTimestamp, VideoUnmatched, VideoTrackingOverflow,
-    AudioReceived, AudioDropped, AudioShortWrite, AudioWriteError, Count
+    AudioReceived, AudioDropped, AudioShortWrite, AudioWriteError,
+    VideoIdrReplay, VideoWaitingForIdr, Count
 };
 
 int64_t monotonic_ns();

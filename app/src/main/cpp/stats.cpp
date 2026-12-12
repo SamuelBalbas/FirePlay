@@ -28,7 +28,8 @@ constexpr const char *kCounterNames[] = {
     "v_recv", "v_queue", "v_present", "v_no_buffer", "v_too_large",
     "v_no_surface", "v_codec_stopped", "v_queue_error", "v_render_error",
     "v_bytes", "v_idr", "v_ts_zero", "v_unmatched", "v_tracking_overflow",
-    "a_recv", "a_drop", "a_short_write", "a_write_error"
+    "a_recv", "a_drop", "a_short_write", "a_write_error",
+    "v_idr_replay", "v_wait_idr"
 };
 static_assert(sizeof(kCounterNames) / sizeof(*kCounterNames) == kCounterCount);
 

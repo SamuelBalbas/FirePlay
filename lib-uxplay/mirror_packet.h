@@ -5,8 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Bound the allocation per video packet, with room for large 4K access units. */
-#define MIRROR_MAX_PAYLOAD (16u * 1024u * 1024u)
+#include "mirror_packet_limits.h"
 
 typedef struct {
     size_t offset;
