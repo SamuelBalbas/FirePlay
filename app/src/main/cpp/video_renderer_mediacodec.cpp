@@ -6,6 +6,7 @@
 // MediaCodec with CSD-0 when the Surface finally appears.
 
 #include "video_renderer_mediacodec.h"
+#include "stats.h"
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <android/log.h>
@@ -42,6 +43,9 @@ void notify_main(const char *method) {
 
 namespace {
 
+namespace stats = fireplay_stats;
+using stats::Counter;
+
 std::mutex g_lock;
 ANativeWindow *g_window = nullptr;
 AMediaCodec   *g_codec  = nullptr;
@@ -54,13 +58,35 @@ std::vector<uint8_t> g_sps_pps;
 int g_source_width = 1920;
 int g_source_height = 1080;
 
+bool contains_idr(const uint8_t *data, int len, bool h265) {
+    if (len < 4) return false;
+    const uint8_t *end = data + len;
+    const uint8_t *current = data + 2;
+    while (current < end - 1) {
+        // The last three bytes of both Annex B prefixes are 00 00 01.
+        const auto *prefix_end = static_cast<const uint8_t *>(std::memchr(current, 1, end - 1 - current));
+        if (!prefix_end) return false;
+        current = prefix_end + 1;
+        if (prefix_end[-2] != 0 || prefix_end[-1] != 0) continue;
+        const uint8_t header = *current;
+        const int type = h265 ? (header >> 1) & 0x3f : header & 0x1f;
+        if (h265 ? (current < end - 1 && (type == 19 || type == 20)) : type == 5) return true;
+    }
+    return false;
+}
+
 void drain_loop() {
     int rendered = 0;
     while (g_drain_run.load()) {
         AMediaCodecBufferInfo info;
         ssize_t idx = AMediaCodec_dequeueOutputBuffer(g_codec, &info, 10 * 1000);
         if (idx >= 0) {
-            AMediaCodec_releaseOutputBuffer(g_codec, idx, true);
+            const auto output_ns = stats::monotonic_ns();
+            const auto released = AMediaCodec_releaseOutputBuffer(g_codec, idx, true);
+            if (!(info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG)) {
+                stats::video_output(info.presentationTimeUs, output_ns);
+                stats::increment(released == AMEDIA_OK ? Counter::VideoPresented : Counter::VideoRenderError);
+            }
             rendered++;
             if (rendered == 1) notify_main("onFirstFrame");
             if (rendered <= 3 || rendered % 60 == 0)
@@ -79,6 +105,7 @@ void drain_loop() {
 void teardown_codec_locked() {
     g_drain_run = false;
     if (g_drain_thread.joinable()) g_drain_thread.join();
+    stats::video_codec_stopped();
     if (g_codec) {
         if (g_started) AMediaCodec_stop(g_codec);
         AMediaCodec_delete(g_codec);
@@ -112,6 +139,10 @@ bool start_codec_locked(int width, int height) {
     if (s != AMEDIA_OK) { LOGE("start %d", s); return false; }
     g_started = true;
     g_csd_sent = !g_sps_pps.empty();
+    char *name = nullptr;
+    const auto name_status = AMediaCodec_getName(g_codec, &name);
+    stats::video_codec_started(name_status == AMEDIA_OK ? name : nullptr, width, height);
+    if (name) AMediaCodec_releaseName(g_codec, name);
     g_drain_run = true;
     g_drain_thread = std::thread(drain_loop);
     LOGI("codec started %dx%d %s csd=%d", width, height, mime, g_csd_sent);
@@ -186,18 +217,28 @@ void fireplay_video_set_sps_pps(const uint8_t *sps, int sps_len, const uint8_t *
 }
 
 void fireplay_video_push_nal(const uint8_t *data, int len, uint64_t pts_ntp) {
-    (void)pts_ntp;
     if (len <= 0) return;
+    const auto arrival_ns = stats::monotonic_ns();
+    const auto arrival_realtime_ns = pts_ntp ? stats::realtime_ns() : 0;
 
     std::lock_guard<std::mutex> g(g_lock);
+    stats::increment(Counter::VideoReceived);
+    stats::increment(Counter::VideoBytes, len);
+    stats::video_arrived(arrival_ns, arrival_realtime_ns, pts_ntp, contains_idr(data, len, g_is_h265));
 
     // Always try to extract SPS+PPS from the stream.
     extract_sps_pps(data, len);
 
-    if (!g_window) return;  // No Surface yet — frames buffered via SPS+PPS extract only.
+    if (!g_window) {
+        stats::increment(Counter::VideoNoSurface);
+        return;
+    }
 
     if (!g_codec) {
-        if (!start_codec_locked(g_source_width, g_source_height)) return;
+        if (!start_codec_locked(g_source_width, g_source_height)) {
+            stats::increment(Counter::VideoCodecStopped);
+            return;
+        }
     }
 
     // Feed SPS+PPS as CODEC_CONFIG if not yet sent and codec just started without CSD.
@@ -221,16 +262,29 @@ void fireplay_video_push_nal(const uint8_t *data, int len, uint64_t pts_ntp) {
     static int64_t pts_counter = 0;
     int64_t pts_us = pts_counter++ * 33333LL;
 
+    const auto dequeue_start_ns = stats::monotonic_ns();
     ssize_t idx = AMediaCodec_dequeueInputBuffer(g_codec, 10 * 1000);
-    if (idx < 0) { drop_in++; }
+    stats::video_input_wait(stats::monotonic_ns() - dequeue_start_ns);
+    if (idx < 0) {
+        drop_in++;
+        stats::increment(g_started ? Counter::VideoNoBuffer : Counter::VideoCodecStopped);
+    }
     else {
         size_t cap = 0;
         uint8_t *buf = AMediaCodec_getInputBuffer(g_codec, idx, &cap);
         if (!buf || (int)cap < len) {
             AMediaCodec_queueInputBuffer(g_codec, idx, 0, 0, 0, 0);
+            stats::increment(Counter::VideoTooLarge);
         } else {
             memcpy(buf, data, len);
-            AMediaCodec_queueInputBuffer(g_codec, idx, 0, len, pts_us, 0);
+            stats::video_submitted(pts_us, stats::monotonic_ns());
+            const auto status = AMediaCodec_queueInputBuffer(g_codec, idx, 0, len, pts_us, 0);
+            if (status == AMEDIA_OK) {
+                stats::increment(Counter::VideoQueued);
+            } else {
+                stats::video_queue_failed(pts_us);
+                stats::increment(Counter::VideoQueueError);
+            }
             queued++;
         }
     }

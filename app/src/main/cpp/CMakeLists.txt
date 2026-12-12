@@ -81,6 +81,7 @@ target_link_libraries(airplay PUBLIC llhttp playfair plist crypto_static)
 # JNI bridge → libfireplay.so (loaded by Java System.loadLibrary)
 add_library(fireplay SHARED
     fireplay_jni.cpp
+    stats.cpp
     audio_renderer_aaudio.cpp
     video_renderer_mediacodec.cpp
 )

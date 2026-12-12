@@ -3,6 +3,7 @@
 //   - Photos/Video (ct=8 AAC-ELD): decoded by Android MediaCodec, pushed to AAudio.
 
 #include "audio_renderer_aaudio.h"
+#include "stats.h"
 #include <ALACDecoder.h>
 #include <ALACBitUtilities.h>
 #include <aaudio/AAudio.h>
@@ -21,6 +22,9 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
 namespace {
+
+namespace stats = fireplay_stats;
+using stats::Counter;
 
 constexpr int kSampleRate = 44100;
 constexpr int kChannels   = 2;
@@ -73,6 +77,15 @@ void open_alac() {
     }
 }
 
+void write_pcm(const void *pcm, int frames) {
+    const auto written = AAudioStream_write(g_stream, pcm, frames, 100 * 1000 * 1000LL);
+    if (written < 0) stats::increment(Counter::AudioWriteError);
+    else if (written < frames) stats::increment(Counter::AudioShortWrite);
+    const auto total_written = AAudioStream_getFramesWritten(g_stream);
+    const auto total_read = AAudioStream_getFramesRead(g_stream);
+    stats::audio_level(total_written - total_read, AAudioStream_getXRunCount(g_stream));
+}
+
 void aac_drain() {
     int rendered = 0;
     while (g_aac_drain_run.load()) {
@@ -83,7 +96,7 @@ void aac_drain() {
             uint8_t *out = AMediaCodec_getOutputBuffer(g_aac, idx, &cap);
             if (out && info.size > 0 && g_stream) {
                 int frames = info.size / (kChannels * sizeof(int16_t));
-                AAudioStream_write(g_stream, out + info.offset, frames, 100 * 1000 * 1000LL);
+                write_pcm(out + info.offset, frames);
                 rendered++;
                 if (rendered <= 3 || rendered % 200 == 0)
                     LOGI("aac out#%d size=%d frames=%d", rendered, info.size, frames);
@@ -150,35 +163,50 @@ void fireplay_audio_shutdown() {
         AAudioStream_close(g_stream);
         g_stream = nullptr;
     }
+    stats::audio_level(0, 0);
     if (g_alac) { delete g_alac; g_alac = nullptr; }
 }
 
 void fireplay_audio_push_alac(const uint8_t *encoded, int encoded_len) {
     std::lock_guard<std::mutex> g(g_lock);
-    if (!g_alac || !g_stream || encoded_len <= 0) return;
+    if (!g_alac || !g_stream || encoded_len <= 0) {
+        stats::increment(Counter::AudioDropped);
+        return;
+    }
     BitBuffer bits;
     BitBufferInit(&bits, const_cast<uint8_t *>(encoded), (uint32_t)encoded_len);
     uint32_t out_frames = 0;
-    if (g_alac->Decode(&bits, g_pcm_buf.data(), kAlacFrameSize, kChannels, &out_frames) != 0) return;
-    if (out_frames) AAudioStream_write(g_stream, g_pcm_buf.data(), out_frames, 100 * 1000 * 1000LL);
+    if (g_alac->Decode(&bits, g_pcm_buf.data(), kAlacFrameSize, kChannels, &out_frames) != 0) {
+        stats::increment(Counter::AudioDropped);
+        return;
+    }
+    if (out_frames) write_pcm(g_pcm_buf.data(), out_frames);
 }
 
 void fireplay_audio_push_aac_eld(const uint8_t *encoded, int encoded_len) {
     std::lock_guard<std::mutex> g(g_lock);
     if (!g_stream) open_aaudio();
-    if (!g_aac && !open_aac_eld()) return;
-    if (encoded_len <= 0) return;
+    if ((!g_aac && !open_aac_eld()) || encoded_len <= 0) {
+        stats::increment(Counter::AudioDropped);
+        return;
+    }
     ssize_t idx = AMediaCodec_dequeueInputBuffer(g_aac, 10 * 1000);
-    if (idx < 0) return;
+    if (idx < 0) {
+        stats::increment(Counter::AudioDropped);
+        return;
+    }
     size_t cap = 0;
     uint8_t *buf = AMediaCodec_getInputBuffer(g_aac, idx, &cap);
     if (!buf || (int)cap < encoded_len) {
         AMediaCodec_queueInputBuffer(g_aac, idx, 0, 0, 0, 0);
+        stats::increment(Counter::AudioDropped);
         return;
     }
     memcpy(buf, encoded, encoded_len);
     static int n = 0;
     n++;
     int64_t pts = (int64_t)n * 10000LL;
-    AMediaCodec_queueInputBuffer(g_aac, idx, 0, encoded_len, pts, 0);
+    if (AMediaCodec_queueInputBuffer(g_aac, idx, 0, encoded_len, pts, 0) != AMEDIA_OK) {
+        stats::increment(Counter::AudioDropped);
+    }
 }

@@ -15,6 +15,7 @@ extern "C" {
 }
 #include "audio_renderer_aaudio.h"
 #include "video_renderer_mediacodec.h"
+#include "stats.h"
 #include <android/native_window_jni.h>
 
 extern void notify_main(const char *method);
@@ -51,7 +52,12 @@ void log_cb(void *, int level, const char *msg) {
 }
 
 void cb_audio_process(void *, raop_ntp_t *, audio_decode_struct *data) {
-    if (!data || data->data_len <= 0) return;
+    using fireplay_stats::Counter;
+    fireplay_stats::increment(Counter::AudioReceived);
+    if (!data || data->data_len <= 0) {
+        fireplay_stats::increment(Counter::AudioDropped);
+        return;
+    }
     static unsigned char last_ct = 0xff;
     if (data->ct != last_ct) {
         LOGI("audio ct changed: %u -> %u (len=%d)", last_ct, data->ct, data->data_len);
@@ -61,14 +67,18 @@ void cb_audio_process(void *, raop_ntp_t *, audio_decode_struct *data) {
         fireplay_audio_push_alac(data->data, data->data_len);
     } else if (data->ct == 8) {
         fireplay_audio_push_aac_eld(data->data, data->data_len);
+    } else {
+        fireplay_stats::increment(Counter::AudioDropped);
     }
 }
 void cb_conn_init_renderer(void *) {
+    fireplay_stats::connection_opened();
     fireplay_audio_init();
     notify_main("onConnectionStart");
     LOGI("conn_init: audio+video ready");
 }
 void cb_conn_destroy_renderer(void *) {
+    fireplay_stats::connection_closed();
     fireplay_audio_shutdown();
     fireplay_video_shutdown();
     LOGI("conn_destroy: audio+video torn down");
@@ -120,7 +130,10 @@ void cb_video_report_size(void *, float *width_source, float *height_source, flo
         if (attached) g_jvm->DetachCurrentThread();
     }
 }
-void cb_mirror_video_running(void *, bool running)                             { LOGI("mirror_video_running=%d", running); }
+void cb_mirror_video_running(void *, bool running) {
+    fireplay_stats::mirroring(running);
+    LOGI("mirror_video_running=%d", running);
+}
 void cb_report_client_request(void *, char *deviceid, char *model, char *name, bool *admit) {
     LOGI("client request deviceid=%s model=%s name=%s", deviceid?deviceid:"", model?model:"", name?name:"");
     if (admit) *admit = true;
@@ -262,6 +275,7 @@ Java_org_fireplay_MainActivity_nativeStart(JNIEnv *env, jclass, jstring jname, j
     LOGI("calling raop_start_httpd port=%d", port);
     int rc = raop_start_httpd(g_raop, &port);
     LOGI("raop_start_httpd rc=%d port=%d", rc, port);
+    if (rc >= 0) fireplay_stats::start();
 
     env->ReleaseStringUTFChars(jname, name);
     return rc;
@@ -273,6 +287,7 @@ Java_org_fireplay_MainActivity_nativeStop(JNIEnv *, jclass) {
     if (g_raop) { raop_stop_httpd(g_raop); raop_destroy(g_raop); g_raop = nullptr; }
     if (g_dnssd) { dnssd_destroy(g_dnssd); g_dnssd = nullptr; }
     fireplay_video_shutdown();
+    fireplay_stats::stop();
     g_logger = nullptr;
 }
 
