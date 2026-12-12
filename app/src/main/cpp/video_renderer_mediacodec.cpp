@@ -57,6 +57,8 @@ std::atomic<bool> g_drain_run{false};
 std::vector<uint8_t> g_sps_pps;
 int g_source_width = 1920;
 int g_source_height = 1080;
+constexpr int64_t kCodecRetryDelayNs = 500000000;
+int64_t g_codec_retry_at_ns = 0;
 
 bool contains_idr(const uint8_t *data, int len, bool h265) {
     if (len < 4) return false;
@@ -103,6 +105,7 @@ void drain_loop() {
 }
 
 void teardown_codec_locked() {
+    g_codec_retry_at_ns = 0;
     g_drain_run = false;
     if (g_drain_thread.joinable()) g_drain_thread.join();
     stats::video_codec_stopped();
@@ -116,13 +119,24 @@ void teardown_codec_locked() {
     }
 }
 
+bool codec_start_failed_locked() {
+    if (g_codec) AMediaCodec_delete(g_codec);
+    g_codec = nullptr;
+    g_codec_retry_at_ns = stats::monotonic_ns() + kCodecRetryDelayNs;
+    return false;
+}
+
 bool start_codec_locked(int width, int height) {
-    if (!g_window) return false;
+    if (!g_window || stats::monotonic_ns() < g_codec_retry_at_ns) return false;
     const char *mime = g_is_h265 ? "video/hevc" : "video/avc";
     g_codec = AMediaCodec_createDecoderByType(mime);
-    if (!g_codec) { LOGE("createDecoder failed"); return false; }
+    if (!g_codec) {
+        LOGE("createDecoder failed");
+        return codec_start_failed_locked();
+    }
 
     AMediaFormat *fmt = AMediaFormat_new();
+    if (!fmt) return codec_start_failed_locked();
     AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mime);
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, width);
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, height);
@@ -134,10 +148,17 @@ bool start_codec_locked(int width, int height) {
 
     media_status_t s = AMediaCodec_configure(g_codec, fmt, g_window, NULL, 0);
     AMediaFormat_delete(fmt);
-    if (s != AMEDIA_OK) { LOGE("configure %d", s); return false; }
+    if (s != AMEDIA_OK) {
+        LOGE("configure %d", s);
+        return codec_start_failed_locked();
+    }
     s = AMediaCodec_start(g_codec);
-    if (s != AMEDIA_OK) { LOGE("start %d", s); return false; }
+    if (s != AMEDIA_OK) {
+        LOGE("start %d", s);
+        return codec_start_failed_locked();
+    }
     g_started = true;
+    g_codec_retry_at_ns = 0;
     g_csd_sent = !g_sps_pps.empty();
     char *name = nullptr;
     const auto name_status = AMediaCodec_getName(g_codec, &name);
