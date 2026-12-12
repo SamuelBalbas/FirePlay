@@ -71,6 +71,7 @@ Window window;
 int64_t last_arrival_ns = 0;
 int64_t last_output_ns = 0;
 int64_t last_idr_ns = 0;
+int64_t window_started_ns = 0;
 int width = 0;
 int height = 0;
 char codec_name[128] = "unknown";
@@ -99,43 +100,62 @@ void make_token(char *value) {
     }
 }
 
-void report(int64_t period_ms, const char *model, int api) {
+void report(bool closing_connection = false) {
     uint64_t opened, closed, closed_with_video;
     int video_width, video_height;
     size_t video_pending;
-    int64_t idr_age_ms;
+    int64_t period_ms, idr_age_ms;
+    bool final;
     char name[sizeof(codec_name)];
     Window samples;
+    std::array<uint64_t, kCounterCount> counts{};
     {
         std::lock_guard<std::mutex> guard(sample_lock);
         opened = connections_opened;
+        if (closing_connection) {
+            if (opened == connections_closed) return;
+            if (mirror_streams) ++connections_closed_with_video;
+            ++connections_closed;
+        }
         closed = connections_closed;
         closed_with_video = connections_closed_with_video;
-        if (opened == closed) {
-            window = {};
-            for (auto &counter : counters) counter.exchange(0, std::memory_order_relaxed);
-            return;
-        }
+        final = closing_connection && opened == closed;
+        if (closing_connection ? !final : opened == closed) return;
+        const auto now_ns = monotonic_ns();
+        period_ms = (now_ns - window_started_ns) / kNsPerMs;
+        window_started_ns = now_ns;
         video_width = width;
         video_height = height;
         video_pending = pending;
-        idr_age_ms = last_idr_ns ? (monotonic_ns() - last_idr_ns) / kNsPerMs : -1;
+        idr_age_ms = last_idr_ns ? (now_ns - last_idr_ns) / kNsPerMs : -1;
         std::snprintf(name, sizeof(name), "%s", codec_name);
         samples = window;
         window = {};
+        for (size_t i = 0; i < kCounterCount; ++i) {
+            counts[i] = counters[i].exchange(0, std::memory_order_relaxed);
+        }
+        if (final) last_arrival_ns = last_output_ns = last_idr_ns = 0;
     }
-    char counts[512]{};
+    char model[PROP_VALUE_MAX] = "unknown";
+    __system_property_get("ro.product.model", model);
+    if (!model[0]) std::snprintf(model, sizeof(model), "%s", "unknown");
+    make_token(model);
+    const int api = android_get_device_api_level();
+    char counter_fields[1024]{};
     size_t used = 0;
-    uint64_t video_bytes = 0;
     for (size_t i = 0; i < kCounterCount; ++i) {
-        const auto value = counters[i].exchange(0, std::memory_order_relaxed);
-        if (i == static_cast<size_t>(Counter::VideoBytes)) video_bytes = value;
-        const int written = std::snprintf(counts + used, sizeof(counts) - used,
-                                          " %s=%" PRIu64, kCounterNames[i], value);
-        if (written < 0 || static_cast<size_t>(written) >= sizeof(counts) - used) break;
+        const size_t available = sizeof(counter_fields) - used;
+        const int written = std::snprintf(counter_fields + used, available,
+                                          " %s=%" PRIu64, kCounterNames[i], counts[i]);
+        if (written < 0 || static_cast<size_t>(written) >= available) {
+            __android_log_write(ANDROID_LOG_INFO, kTag, final ? "final=1 truncated=1" : "truncated=1");
+            return;
+        }
         used += static_cast<size_t>(written);
     }
-    __android_log_print(ANDROID_LOG_INFO, kTag,
+    const auto video_bytes = counts[static_cast<size_t>(Counter::VideoBytes)];
+    char line[2048];
+    const int written = std::snprintf(line, sizeof(line),
         "window_ms=%" PRId64 " codec=%s width=%d height=%d api=%d model=%s%s"
         " arrive_avg_us=%" PRId64 " arrive_max_us=%" PRId64
         " out_avg_us=%" PRId64 " out_max_us=%" PRId64
@@ -144,28 +164,25 @@ void report(int64_t period_ms, const char *model, int api) {
         " age_avg_us=%" PRId64 " age_max_us=%" PRId64
         " v_bytes_s=%.0f v_pending=%zu idr_age_ms=%" PRId64 " a_pending_frames=%" PRId64 " a_xruns=%d"
         " tcp_opened_total=%" PRIu64 " tcp_closed_total=%" PRIu64
-        " tcp_closed_video_total=%" PRIu64,
-        period_ms, name, video_width, video_height, api, model, counts,
+        " tcp_closed_video_total=%" PRIu64 "%s",
+        period_ms, name, video_width, video_height, api, model, counter_fields,
         samples.arrival.mean(), samples.arrival.max_us, samples.output.mean(), samples.output.max_us,
         samples.input_wait.mean(), samples.input_wait.max_us, samples.decode.mean(), samples.decode.max_us,
         samples.arrival_age.mean(), samples.arrival_age.max_us,
         period_ms > 0 ? video_bytes * 1000.0 / period_ms : 0.0, video_pending, idr_age_ms,
         audio_pending_frames.load(std::memory_order_relaxed), audio_xruns.load(std::memory_order_relaxed),
-        opened, closed, closed_with_video);
+        opened, closed, closed_with_video, final ? " final=1" : "");
+    if (written < 0 || static_cast<size_t>(written) >= sizeof(line)) {
+        __android_log_write(ANDROID_LOG_INFO, kTag, final ? "final=1 truncated=1" : "truncated=1");
+        return;
+    }
+    __android_log_write(ANDROID_LOG_INFO, kTag, line);
 }
 
 void report_loop() {
-    char model[PROP_VALUE_MAX] = "unknown";
-    __system_property_get("ro.product.model", model);
-    if (!model[0]) std::snprintf(model, sizeof(model), "%s", "unknown");
-    make_token(model);
-    const int api = android_get_device_api_level();
-    int64_t previous_ns = monotonic_ns();
     std::unique_lock<std::mutex> guard(reporter_lock);
     while (!reporter_wake.wait_for(guard, std::chrono::seconds(1), [] { return !running; })) {
-        const int64_t now_ns = monotonic_ns();
-        report((now_ns - previous_ns) / kNsPerMs, model, api);
-        previous_ns = now_ns;
+        report();
     }
 }
 
@@ -206,16 +223,20 @@ void stop() {
 
 void connection_opened() {
     std::lock_guard<std::mutex> guard(sample_lock);
+    if (connections_opened == connections_closed) {
+        window = {};
+        last_arrival_ns = last_output_ns = last_idr_ns = 0;
+        for (auto &counter : counters) counter.store(0, std::memory_order_relaxed);
+        window_started_ns = monotonic_ns();
+    }
     ++connections_opened;
 }
 
 void connection_closed() {
-    std::lock_guard<std::mutex> guard(sample_lock);
-    if (mirror_streams) ++connections_closed_with_video;
-    ++connections_closed;
-    if (connections_opened == connections_closed) {
-        last_arrival_ns = last_output_ns = last_idr_ns = 0;
-    }
+    // Keep the final window ordered with regular reports. No renderer lock is
+    // acquired here, and the final snapshot precedes the renderer teardown.
+    std::lock_guard<std::mutex> guard(reporter_lock);
+    report(true);
 }
 
 void mirroring(bool active) {
