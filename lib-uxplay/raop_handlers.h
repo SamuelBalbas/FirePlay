@@ -899,9 +899,7 @@ raop_handler_setup(raop_conn_t *conn,
         }
         unsigned short timing_lport = raop->timing_lport;
 
-        conn->raop_ntp = NULL;
-        conn->raop_rtp = NULL;
-        conn->raop_rtp_mirror = NULL;
+        raop_destroy_media(conn);
         char remote[40] = { 0 };
         int len = utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, remote, (int) sizeof(remote));
         if (!len || len > (int) sizeof(remote)) {
@@ -914,7 +912,12 @@ raop_handler_setup(raop_conn_t *conn,
         }
         conn->raop_ntp = raop_ntp_init(raop->logger, &raop->callbacks, remote,
                                        conn->remotelen, (unsigned short) timing_rport, &time_protocol);
-        raop_ntp_start(conn->raop_ntp, &timing_lport);
+        if (!conn->raop_ntp || !raop_ntp_start(conn->raop_ntp, &timing_lport)) {
+            http_response_set_disconnect(response, 1);
+            plist_free(res_root_node);
+            plist_free(req_root_node);
+            return;
+        }
         conn->raop_rtp = raop_rtp_init(raop->logger, &raop->callbacks, conn->raop_ntp,
                                        remote, conn->remotelen, aeskey, aesiv);
         conn->raop_rtp_mirror = raop_rtp_mirror_init(raop->logger, &raop->callbacks,
@@ -954,9 +957,11 @@ raop_handler_setup(raop_conn_t *conn,
                 logger_log(raop->logger, LOGGER_DEBUG, "streamConnectionID (needed for AES-CTR video decryption"
                            " key and iv): %llu", stream_connection_id);
 
-                if (conn->raop_rtp_mirror) {
+                if (conn->raop_rtp_mirror && !conn->video_started) {
                     raop_rtp_mirror_init_aes(conn->raop_rtp_mirror, &stream_connection_id);
-                    raop_rtp_mirror_start(conn->raop_rtp_mirror, &dport, raop->clientFPSdata);
+                    conn->video_started = raop_rtp_mirror_start(conn->raop_rtp_mirror, &dport, raop->clientFPSdata);
+                }
+                if (conn->video_started) {
                     logger_log(raop->logger, LOGGER_DEBUG, "Mirroring initialized successfully");
                 } else {
                     logger_log(raop->logger, LOGGER_ERR, "Mirroring not initialized at SETUP, playing will fail!");
@@ -1022,8 +1027,10 @@ raop_handler_setup(raop_conn_t *conn,
                     raop->callbacks.audio_get_format(raop->callbacks.cls, &ct, &spf, &usingScreen, &isMedia, &audioFormat);
                 }
 
-                if (conn->raop_rtp) {
-                    raop_rtp_start_audio(conn->raop_rtp, &remote_cport, &cport, &dport, &ct, &sr);
+                if (conn->raop_rtp && !conn->audio_started) {
+                    conn->audio_started = raop_rtp_start_audio(conn->raop_rtp, &remote_cport, &cport, &dport, &ct, &sr);
+                }
+                if (conn->audio_started) {
                     logger_log(raop->logger, LOGGER_DEBUG, "RAOP initialized success");
                 } else {
                     logger_log(raop->logger, LOGGER_ERR, "RAOP not initialized at SETUP, playing will fail!");
@@ -1268,35 +1275,21 @@ raop_handler_teardown(raop_conn_t *conn,
   
     http_response_add_header(response, "Connection", "close");
   
-    if (teardown_96) {
-        if (conn->raop_rtp) {
-            /* Stop our audio RTP session */
-            raop_rtp_stop(conn->raop_rtp);
-            /* stop any  coverart rendering */
-            if (raop->callbacks.audio_stop_coverart_rendering) {
-                raop->callbacks.audio_stop_coverart_rendering(raop->callbacks.cls);
-            }
-        }
-    } else if (teardown_110) {
+    if (teardown_110) {
         if (raop->hls_pending) {
             raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_TO_HLS_TEARDOWN);
         } else {
             raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
         }
-        if (conn->raop_rtp_mirror) {
-        /* Stop our video RTP session */
-            raop_rtp_mirror_stop(conn->raop_rtp_mirror);
+    }
+
+    if (teardown_96 || teardown_110) {
+        raop_stop_media(conn, teardown_96, teardown_110);
+        if (teardown_96 && conn->raop_rtp && raop->callbacks.audio_stop_coverart_rendering) {
+            raop->callbacks.audio_stop_coverart_rendering(raop->callbacks.cls);
         }
     } else {
-        /* Destroy our sessions */
-        if (conn->raop_rtp) {
-            raop_rtp_destroy(conn->raop_rtp);
-            conn->raop_rtp = NULL;
-        }
-        if (conn->raop_rtp_mirror) {
-            raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
-            conn->raop_rtp_mirror = NULL;
-        }
+        raop_destroy_media(conn);
         /* shut down any HLS connections */
         int hls_count = httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_HLS);
         if (hls_count) {

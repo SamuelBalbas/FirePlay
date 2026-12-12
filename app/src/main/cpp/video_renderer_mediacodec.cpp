@@ -96,7 +96,6 @@ void teardown_codec_locked() {
         AMediaCodec_delete(g_codec);
         g_codec = nullptr;
         g_started = false;
-        notify_main("onMediaIdle");
     }
 }
 

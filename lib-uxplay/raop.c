@@ -103,6 +103,8 @@ struct raop_conn_s {
     raop_ntp_t *raop_ntp;
     raop_rtp_t *raop_rtp;
     raop_rtp_mirror_t *raop_rtp_mirror;
+    bool audio_started;
+    bool video_started;
     fairplay_t *fairplay;
     pairing_session_t *session;
   
@@ -121,6 +123,32 @@ struct raop_conn_s {
     bool have_active_remote;
 };
 typedef struct raop_conn_s raop_conn_t;
+
+static void
+raop_stop_media(raop_conn_t *conn, bool audio, bool video) {
+    if (audio && conn->raop_rtp) raop_rtp_stop(conn->raop_rtp);
+    if (video && conn->raop_rtp_mirror) raop_rtp_mirror_stop(conn->raop_rtp_mirror);
+
+    const bool audio_ended = audio && conn->audio_started;
+    const bool video_ended = video && conn->video_started;
+    if (audio_ended) conn->audio_started = false;
+    if (video_ended) conn->video_started = false;
+    raop_callbacks_t *cb = &conn->raop->callbacks;
+    if ((audio_ended || video_ended) && cb->media_end) {
+        cb->media_end(cb->cls, audio_ended, video_ended);
+    }
+}
+
+static void
+raop_destroy_media(raop_conn_t *conn) {
+    raop_stop_media(conn, true, true);
+    raop_rtp_destroy(conn->raop_rtp);
+    raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
+    raop_ntp_destroy(conn->raop_ntp);
+    conn->raop_rtp = NULL;
+    conn->raop_rtp_mirror = NULL;
+    conn->raop_ntp = NULL;
+}
 
 #include "raop_handlers.h"
 #include "http_handlers.h"
@@ -274,7 +302,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
                 utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, ipaddr, (int) (sizeof(ipaddr)));
                 if (httpd_nohold(raop->httpd)) {
                     logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);		  
-                    httpd_remove_known_connections(raop->httpd);
+                    httpd_remove_known_connections_now(raop->httpd, conn);
                     if (raop->callbacks.video_reset) {
                         raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_NOHOLD);
                     }
@@ -302,18 +330,17 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
                 if (raop_rtp_mirror) {
                     logger_log(raop->logger, LOGGER_DEBUG, "New AirPlay connection: stopping RAOP mirror"
                                " service on RAOP connection %p", raop_conn);
-                    raop_rtp_mirror_stop(raop_rtp_mirror);
                 }
 
                 raop_rtp_t *raop_rtp = raop_conn->raop_rtp;
                 if (raop_rtp) {
                     logger_log(raop->logger, LOGGER_DEBUG, "New AirPlay connection: stopping RAOP audio"
                                " service on RAOP connection %p", raop_conn);
-                    raop_rtp_stop(raop_rtp);
                 }
+                raop_stop_media(raop_conn, true, true);
 
                 raop_ntp_t *raop_ntp = raop_conn->raop_ntp;
-                if (raop_rtp) {
+                if (raop_ntp) {
                     logger_log(raop->logger, LOGGER_DEBUG, "New AirPlay connection: stopping NTP time"
                                " service on RAOP connection %p", raop_conn);
                     raop_ntp_stop(raop_ntp);
@@ -553,17 +580,7 @@ conn_destroy(void *ptr) {
         raop->callbacks.conn_destroy(raop->callbacks.cls);
     }
 
-    if (conn->raop_rtp) {
-        /* This is done in case TEARDOWN was not called */
-        raop_rtp_destroy(conn->raop_rtp);
-    }
-    if (conn->raop_rtp_mirror) {
-        /* This is done in case TEARDOWN was not called */
-        raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
-    }
-    if (conn->raop_ntp) {
-        raop_ntp_destroy(conn->raop_ntp);
-    }
+    raop_destroy_media(conn);
 
     if (raop->callbacks.video_flush) {
         raop->callbacks.video_flush(raop->callbacks.cls);

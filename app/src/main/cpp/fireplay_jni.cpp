@@ -71,17 +71,21 @@ void cb_audio_process(void *, raop_ntp_t *, audio_decode_struct *data) {
         fireplay_stats::increment(Counter::AudioDropped);
     }
 }
-void cb_conn_init_renderer(void *) {
+void cb_conn_init(void *) {
     fireplay_stats::connection_opened();
-    fireplay_audio_init();
-    notify_main("onConnectionStart");
-    LOGI("conn_init: audio+video ready");
 }
-void cb_conn_destroy_renderer(void *) {
+void cb_conn_destroy(void *) {
     fireplay_stats::connection_closed();
-    fireplay_audio_shutdown();
-    fireplay_video_shutdown();
-    LOGI("conn_destroy: audio+video torn down");
+}
+void cb_audio_start(void *) {
+    fireplay_audio_init();
+}
+void cb_media_end(void *, bool audio, bool video) {
+    if (audio) fireplay_audio_shutdown();
+    if (video) {
+        fireplay_video_shutdown();
+        notify_main("onMediaIdle");
+    }
 }
 void cb_video_process(void *, raop_ntp_t *, video_decode_struct *data) {
     if (!data || data->data_len <= 0) return;
@@ -133,6 +137,7 @@ void cb_video_report_size(void *, float *width_source, float *height_source, flo
 void cb_mirror_video_running(void *, bool running) {
     fireplay_stats::mirroring(running);
     LOGI("mirror_video_running=%d", running);
+    if (running) notify_main("onConnectionStart");
 }
 void cb_report_client_request(void *, char *deviceid, char *model, char *name, bool *admit) {
     LOGI("client request deviceid=%s model=%s name=%s", deviceid?deviceid:"", model?model:"", name?name:"");
@@ -194,8 +199,10 @@ Java_org_fireplay_MainActivity_nativeStart(JNIEnv *env, jclass, jstring jname, j
     cb.conn_feedback = cb_conn_feedback;
     cb.conn_reset = cb_conn_reset;
     cb.video_reset = cb_video_reset;
-    cb.conn_init = cb_conn_init_renderer;
-    cb.conn_destroy = cb_conn_destroy_renderer;
+    cb.conn_init = cb_conn_init;
+    cb.conn_destroy = cb_conn_destroy;
+    cb.audio_start = cb_audio_start;
+    cb.media_end = cb_media_end;
     cb.conn_teardown = cb_conn_teardown;
     cb.audio_flush = cb_audio_flush;
     cb.video_flush = cb_video_flush;

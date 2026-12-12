@@ -346,6 +346,17 @@ httpd_remove_known_connections(httpd_t *httpd) {
 }
 
 void
+httpd_remove_known_connections_now(httpd_t *httpd, const void *current) {
+    for (int i = 0; i < httpd->max_connections; i++) {
+        http_connection_t *connection = &httpd->connections[i];
+        if (connection->connected && connection->user_data != current &&
+            connection->type != CONNECTION_TYPE_UNKNOWN) {
+            httpd_remove_connection(httpd, connection, 0);
+        }
+    }
+}
+
+void
 httpd_remove_connections_by_type(httpd_t *httpd, connection_type_t type) {
     for (int i = 0; i < httpd->max_connections; i++) {
         http_connection_t *connection = &httpd->connections[i];

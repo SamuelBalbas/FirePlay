@@ -713,6 +713,9 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
     }
     *control_lport = raop_rtp->control_lport;
     *data_lport = raop_rtp->data_lport;
+    if (raop_rtp->callbacks.audio_start) {
+        raop_rtp->callbacks.audio_start(raop_rtp->callbacks.cls);
+    }
     MUTEX_UNLOCK(raop_rtp->run_mutex);
     return true;
 }

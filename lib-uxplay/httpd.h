@@ -39,6 +39,8 @@ struct httpd_callbacks_s {
 typedef struct httpd_callbacks_s httpd_callbacks_t;
 bool httpd_nohold(httpd_t *httpd);
 void httpd_remove_known_connections(httpd_t *httpd);
+/* Only from the HTTP request thread. The current connection is kept. */
+void httpd_remove_known_connections_now(httpd_t *httpd, const void *current);
 void httpd_remove_connections_by_type(httpd_t *httpd, connection_type_t type);
 
 int httpd_set_connection_type (httpd_t *http, void *user_data, connection_type_t type);
