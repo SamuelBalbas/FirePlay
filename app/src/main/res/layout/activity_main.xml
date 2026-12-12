@@ -41,4 +41,17 @@
             android:textColor="#B0B0B0"
             android:textSize="20sp" />
     </LinearLayout>
+
+    <TextView
+        android:id="@+id/playbackMode"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|end"
+        android:layout_margin="16dp"
+        android:background="#99000000"
+        android:paddingHorizontal="8dp"
+        android:paddingVertical="4dp"
+        android:textColor="#FFFFFF"
+        android:textSize="16sp"
+        android:visibility="gone" />
 </FrameLayout>
