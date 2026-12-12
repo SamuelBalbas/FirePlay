@@ -3,6 +3,13 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val experimentFps = providers.gradleProperty("fireplayMaxFps").orElse("30").get()
+require(experimentFps == "30" || experimentFps == "60")
+val bufferMs = providers.gradleProperty("fireplayBufferMs").orElse("1000").get().toInt()
+val queueMs = providers.gradleProperty("fireplayQueueMs").orElse("4000").get().toInt()
+val queueMiB = providers.gradleProperty("fireplayQueueMiB").orElse("32").get().toInt()
+require(bufferMs in 300..10000 && queueMs in bufferMs..30000 && queueMiB in 1..128)
+
 android {
     namespace = "org.fireplay"
     compileSdk = 34
@@ -12,8 +19,8 @@ android {
         applicationId = "org.fireplay"
         minSdk = 28        // Fire OS 7 = Android 9
         targetSdk = 28     // targeting Fire OS 7 specifically for AFTGAZL
-        versionCode = 9
-        versionName = "0.2.1-fase2"
+        versionCode = if (experimentFps == "60") 11 else 10
+        versionName = "0.3.0-exp$experimentFps"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
@@ -22,6 +29,12 @@ android {
             cmake {
                 cppFlags += "-std=c++17"
                 cFlags += listOf("-Wall", "-O2")
+                arguments += listOf(
+                    "-DFIREPLAY_MAX_FPS=$experimentFps",
+                    "-DFIREPLAY_BUFFER_MS=$bufferMs",
+                    "-DFIREPLAY_QUEUE_MS=$queueMs",
+                    "-DFIREPLAY_QUEUE_MIB=$queueMiB"
+                )
             }
         }
     }

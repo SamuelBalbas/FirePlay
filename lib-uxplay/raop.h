@@ -84,6 +84,7 @@ struct raop_callbacks_s {
     void  (*conn_init)(void *cls);
     void  (*conn_destroy)(void *cls);
     void  (*audio_start)(void *cls);
+    void  (*media_stopping)(void *cls, bool audio, bool video);
     void  (*media_end)(void *cls, bool audio, bool video);
     void  (*conn_teardown)(void *cls, bool *teardown_96, bool *teardown_110 );
     void  (*audio_flush)(void *cls);

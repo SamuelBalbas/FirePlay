@@ -4,6 +4,7 @@
 
 #include "audio_renderer_aaudio.h"
 #include "stats.h"
+#include "playout.h"
 #include <ALACDecoder.h>
 #include <ALACBitUtilities.h>
 #include <aaudio/AAudio.h>
@@ -11,6 +12,7 @@
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <atomic>
+#include <array>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -24,6 +26,7 @@
 namespace {
 
 namespace stats = fireplay_stats;
+namespace playout = fireplay::playout;
 using stats::Counter;
 
 constexpr int kSampleRate = 44100;
@@ -41,6 +44,43 @@ AMediaCodec *g_aac = nullptr;
 bool g_aac_started = false;
 std::thread g_aac_drain;
 std::atomic<bool> g_aac_drain_run{false};
+std::atomic<int64_t> g_previous_pcm_target{0};
+std::mutex g_audio_pts_lock;
+struct AacDeadline { int64_t pts = 0, target = 0; };
+std::array<AacDeadline, 256> g_aac_deadlines{};
+size_t g_aac_deadline_slot = 0;
+
+void remember_aac_target(int64_t pts, int64_t target) {
+    std::lock_guard<std::mutex> lock(g_audio_pts_lock);
+    g_aac_deadlines[g_aac_deadline_slot] = {pts, target};
+    g_aac_deadline_slot = (g_aac_deadline_slot + 1) % g_aac_deadlines.size();
+}
+
+int64_t take_aac_target(int64_t pts) {
+    std::lock_guard<std::mutex> lock(g_audio_pts_lock);
+    for (auto &entry : g_aac_deadlines) {
+        if (entry.pts == pts) {
+            const auto target = entry.target;
+            entry = {};
+            return target;
+        }
+    }
+    return 0;
+}
+
+bool audio_presentation(int64_t next_frame, int64_t &audible_ns) {
+    int64_t played = 0, timestamp = 0;
+    if (AAudioStream_getTimestamp(g_stream, CLOCK_MONOTONIC, &played, &timestamp) != AAUDIO_OK) {
+        return false;
+    }
+    const int32_t rate = AAudioStream_getSampleRate(g_stream);
+    const auto now = stats::monotonic_ns();
+    if (rate <= 0 || timestamp <= 0 || std::abs(now - timestamp) > fireplay::kSecond) return false;
+    const auto samples = next_frame - played;
+    if (std::abs(samples) > static_cast<int64_t>(rate) * 2) return false;
+    audible_ns = timestamp + samples * fireplay::kSecond / rate;
+    return true;
+}
 
 const uint8_t kAlacCookie[] = {
     0x00, 0x00, 0x01, 0x60, 0x00, 0x10, 0x28, 0x0a,
@@ -77,13 +117,33 @@ void open_alac() {
     }
 }
 
-void write_pcm(const void *pcm, int frames) {
+void write_pcm(const void *pcm, int frames, int64_t target_ns) {
+    const auto before_frame = AAudioStream_getFramesWritten(g_stream);
+    if (target_ns) {
+        const auto previous = g_previous_pcm_target.exchange(target_ns);
+        const auto now = stats::monotonic_ns();
+        int64_t audible = now;
+        const bool timestamp_valid = audio_presentation(before_frame, audible);
+        const auto lead = timestamp_valid ? std::max<int64_t>(0, audible - now) : 0;
+        // Establish the requested phase once, then let the device consume
+        // continuous PCM. Re-establish it after a genuine media gap.
+        if ((!previous || target_ns - previous > 80 * fireplay::kMs) &&
+            !playout::wait_audio(target_ns - lead)) return;
+        if (!playout::audio_active()) return;
+    }
     const auto written = AAudioStream_write(g_stream, pcm, frames, 100 * 1000 * 1000LL);
     if (written < 0) stats::increment(Counter::AudioWriteError);
     else if (written < frames) stats::increment(Counter::AudioShortWrite);
     const auto total_written = AAudioStream_getFramesWritten(g_stream);
     const auto total_read = AAudioStream_getFramesRead(g_stream);
     stats::audio_level(total_written - total_read, AAudioStream_getXRunCount(g_stream));
+    if (target_ns && written > 0) {
+        int64_t first_audible = 0, next_audible = 0;
+        if (audio_presentation(before_frame, first_audible) && audio_presentation(total_written, next_audible)) {
+            playout::audio_sample(first_audible - target_ns,
+                                  std::max<int64_t>(0, next_audible - stats::monotonic_ns()));
+        }
+    }
 }
 
 void aac_drain() {
@@ -96,7 +156,7 @@ void aac_drain() {
             uint8_t *out = AMediaCodec_getOutputBuffer(g_aac, idx, &cap);
             if (out && info.size > 0 && g_stream) {
                 int frames = info.size / (kChannels * sizeof(int16_t));
-                write_pcm(out + info.offset, frames);
+                write_pcm(out + info.offset, frames, take_aac_target(info.presentationTimeUs));
                 rendered++;
                 if (rendered <= 3 || rendered % 200 == 0)
                     LOGI("aac out#%d size=%d frames=%d", rendered, info.size, frames);
@@ -158,6 +218,12 @@ void fireplay_audio_init() {
 void fireplay_audio_shutdown() {
     std::lock_guard<std::mutex> g(g_lock);
     close_aac_eld();
+    {
+        std::lock_guard<std::mutex> lock(g_audio_pts_lock);
+        g_aac_deadlines.fill({});
+        g_aac_deadline_slot = 0;
+    }
+    g_previous_pcm_target = 0;
     if (g_stream) {
         AAudioStream_requestStop(g_stream);
         AAudioStream_close(g_stream);
@@ -167,7 +233,7 @@ void fireplay_audio_shutdown() {
     if (g_alac) { delete g_alac; g_alac = nullptr; }
 }
 
-void fireplay_audio_push_alac(const uint8_t *encoded, int encoded_len) {
+void fireplay_audio_push_alac(const uint8_t *encoded, int encoded_len, int64_t target_ns) {
     std::lock_guard<std::mutex> g(g_lock);
     if (!g_alac || !g_stream || encoded_len <= 0) {
         stats::increment(Counter::AudioDropped);
@@ -180,10 +246,10 @@ void fireplay_audio_push_alac(const uint8_t *encoded, int encoded_len) {
         stats::increment(Counter::AudioDropped);
         return;
     }
-    if (out_frames) write_pcm(g_pcm_buf.data(), out_frames);
+    if (out_frames) write_pcm(g_pcm_buf.data(), out_frames, target_ns);
 }
 
-void fireplay_audio_push_aac_eld(const uint8_t *encoded, int encoded_len) {
+void fireplay_audio_push_aac_eld(const uint8_t *encoded, int encoded_len, int64_t target_ns) {
     std::lock_guard<std::mutex> g(g_lock);
     if (!g_stream) open_aaudio();
     if ((!g_aac && !open_aac_eld()) || encoded_len <= 0) {
@@ -206,7 +272,9 @@ void fireplay_audio_push_aac_eld(const uint8_t *encoded, int encoded_len) {
     static int n = 0;
     n++;
     int64_t pts = (int64_t)n * 10000LL;
+    if (target_ns) remember_aac_target(pts, target_ns);
     if (AMediaCodec_queueInputBuffer(g_aac, idx, 0, encoded_len, pts, 0) != AMEDIA_OK) {
+        if (target_ns) take_aac_target(pts);
         stats::increment(Counter::AudioDropped);
     }
 }

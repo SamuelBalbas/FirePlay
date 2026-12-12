@@ -81,9 +81,16 @@ target_link_libraries(airplay PUBLIC llhttp playfair plist crypto_static)
 # JNI bridge → libfireplay.so (loaded by Java System.loadLibrary)
 add_library(fireplay SHARED
     fireplay_jni.cpp
+    playout.cpp
     stats.cpp
     audio_renderer_aaudio.cpp
     video_renderer_mediacodec.cpp
+)
+target_compile_definitions(fireplay PRIVATE
+    FIREPLAY_MAX_FPS=${FIREPLAY_MAX_FPS}
+    FIREPLAY_BUFFER_MS=${FIREPLAY_BUFFER_MS}
+    FIREPLAY_QUEUE_MS=${FIREPLAY_QUEUE_MS}
+    FIREPLAY_QUEUE_MIB=${FIREPLAY_QUEUE_MIB}
 )
 target_include_directories(fireplay PRIVATE ${ALAC}/codec)
 find_library(log-lib log)

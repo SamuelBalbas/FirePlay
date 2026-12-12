@@ -1,4 +1,5 @@
 #include "stats.h"
+#include "playout.h"
 
 #include <android/api-level.h>
 #include <android/log.h>
@@ -59,6 +60,7 @@ struct Window {
 struct Submission {
     int64_t pts_us = -1;
     int64_t at_ns = 0;
+    int64_t target_ns = 0;
 };
 
 // Keep matching metadata bounded without retaining any media data. A linear
@@ -142,6 +144,10 @@ void report(bool closing_connection = false) {
     if (!model[0]) std::snprintf(model, sizeof(model), "%s", "unknown");
     make_token(model);
     const int api = android_get_device_api_level();
+    const char mode = fireplay::playout::mode();
+    const char *truncated = mode == 'A'
+        ? (final ? "mode=A final=1 truncated=1" : "mode=A truncated=1")
+        : (final ? "mode=B final=1 truncated=1" : "mode=B truncated=1");
     char counter_fields[1024]{};
     size_t used = 0;
     for (size_t i = 0; i < kCounterCount; ++i) {
@@ -149,7 +155,7 @@ void report(bool closing_connection = false) {
         const int written = std::snprintf(counter_fields + used, available,
                                           " %s=%" PRIu64, kCounterNames[i], counts[i]);
         if (written < 0 || static_cast<size_t>(written) >= available) {
-            __android_log_write(ANDROID_LOG_INFO, kTag, final ? "final=1 truncated=1" : "truncated=1");
+            __android_log_write(ANDROID_LOG_INFO, kTag, truncated);
             return;
         }
         used += static_cast<size_t>(written);
@@ -157,7 +163,7 @@ void report(bool closing_connection = false) {
     const auto video_bytes = counts[static_cast<size_t>(Counter::VideoBytes)];
     char line[2048];
     const int written = std::snprintf(line, sizeof(line),
-        "window_ms=%" PRId64 " codec=%s width=%d height=%d api=%d model=%s%s"
+        "mode=%c window_ms=%" PRId64 " codec=%s width=%d height=%d api=%d model=%s%s"
         " arrive_avg_us=%" PRId64 " arrive_max_us=%" PRId64
         " out_avg_us=%" PRId64 " out_max_us=%" PRId64
         " input_wait_avg_us=%" PRId64 " input_wait_max_us=%" PRId64
@@ -166,7 +172,7 @@ void report(bool closing_connection = false) {
         " v_bytes_s=%.0f v_pending=%zu idr_age_ms=%" PRId64 " a_pending_frames=%" PRId64 " a_xruns=%d"
         " tcp_opened_total=%" PRIu64 " tcp_closed_total=%" PRIu64
         " tcp_closed_video_total=%" PRIu64 "%s",
-        period_ms, name, video_width, video_height, api, model, counter_fields,
+        mode, period_ms, name, video_width, video_height, api, model, counter_fields,
         samples.arrival.mean(), samples.arrival.max_us, samples.output.mean(), samples.output.max_us,
         samples.input_wait.mean(), samples.input_wait.max_us, samples.decode.mean(), samples.decode.max_us,
         samples.arrival_age.mean(), samples.arrival_age.max_us,
@@ -174,10 +180,11 @@ void report(bool closing_connection = false) {
         audio_pending_frames.load(std::memory_order_relaxed), audio_xruns.load(std::memory_order_relaxed),
         opened, closed, closed_with_video, final ? " final=1" : "");
     if (written < 0 || static_cast<size_t>(written) >= sizeof(line)) {
-        __android_log_write(ANDROID_LOG_INFO, kTag, final ? "final=1 truncated=1" : "truncated=1");
+        __android_log_write(ANDROID_LOG_INFO, kTag, truncated);
         return;
     }
     __android_log_write(ANDROID_LOG_INFO, kTag, line);
+    fireplay::playout::report(final);
 }
 
 void report_loop() {
@@ -266,7 +273,7 @@ void video_input_wait(int64_t elapsed_ns) {
     window.input_wait.add(elapsed_ns);
 }
 
-void video_submitted(int64_t pts_us, int64_t submitted_ns) {
+void video_submitted(int64_t pts_us, int64_t submitted_ns, int64_t target_ns) {
     std::lock_guard<std::mutex> guard(sample_lock);
     auto empty = std::find_if(submissions.begin(), submissions.end(),
                               [](const Submission &s) { return s.pts_us < 0; });
@@ -277,7 +284,7 @@ void video_submitted(int64_t pts_us, int64_t submitted_ns) {
     } else {
         ++pending;
     }
-    *empty = {pts_us, submitted_ns};
+    *empty = {pts_us, submitted_ns, target_ns};
 }
 
 void video_queue_failed(int64_t pts_us) {
@@ -290,18 +297,20 @@ void video_queue_failed(int64_t pts_us) {
     }
 }
 
-void video_output(int64_t pts_us, int64_t output_ns) {
+int64_t video_output(int64_t pts_us, int64_t output_ns) {
     std::lock_guard<std::mutex> guard(sample_lock);
     if (last_output_ns) window.output.add(output_ns - last_output_ns);
     last_output_ns = output_ns;
     for (auto &submission : submissions) {
         if (submission.pts_us != pts_us) continue;
         window.decode.add(output_ns - submission.at_ns);
+        const auto target = submission.target_ns;
         submission = {};
         --pending;
-        return;
+        return target;
     }
     increment(Counter::VideoUnmatched);
+    return 0;
 }
 
 void video_codec_started(const char *name, int w, int h) {

@@ -125,7 +125,16 @@ struct raop_conn_s {
 typedef struct raop_conn_s raop_conn_t;
 
 static void
+raop_cancel_media(raop_conn_t *conn, bool audio, bool video) {
+    raop_callbacks_t *cb = &conn->raop->callbacks;
+    audio = audio && conn->audio_started;
+    video = video && conn->video_started;
+    if ((audio || video) && cb->media_stopping) cb->media_stopping(cb->cls, audio, video);
+}
+
+static void
 raop_stop_media(raop_conn_t *conn, bool audio, bool video) {
+    raop_cancel_media(conn, audio, video);
     if (audio && conn->raop_rtp) raop_rtp_stop(conn->raop_rtp);
     if (video && conn->raop_rtp_mirror) raop_rtp_mirror_stop(conn->raop_rtp_mirror);
 
@@ -576,6 +585,8 @@ conn_destroy(void *ptr) {
     raop_t *raop = conn->raop;
     logger_log(raop->logger, LOGGER_DEBUG, "Destroying connection");
 
+    // Cancel compressed-queue waits before the final diagnostics and joins.
+    raop_cancel_media(conn, true, true);
     if (raop->callbacks.conn_destroy) {
         raop->callbacks.conn_destroy(raop->callbacks.cls);
     }

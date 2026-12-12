@@ -16,7 +16,9 @@ extern "C" {
 #include "audio_renderer_aaudio.h"
 #include "video_renderer_mediacodec.h"
 #include "stats.h"
+#include "playout.h"
 #include <android/native_window_jni.h>
+#include <limits>
 
 extern void notify_main(const char *method);
 
@@ -39,10 +41,19 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
 
 namespace {
 
+namespace playout = fireplay::playout;
 raop_t   *g_raop = nullptr;
 dnssd_t  *g_dnssd = nullptr;
 logger_t *g_logger = nullptr;
 bool g_video_idle_reported = false;  // HTTP thread, including stream starts.
+bool g_using_screen = false;        // Audio SETUP and start share the HTTP thread.
+
+fireplay::MediaTime media_time(uint64_t local, uint64_t remote) {
+    constexpr auto max_timestamp = static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 2);
+    return {fireplay_stats::monotonic_ns(), fireplay_stats::realtime_ns(),
+            local <= max_timestamp ? static_cast<int64_t>(local) : 0,
+            remote <= max_timestamp ? static_cast<int64_t>(remote) : 0};
+}
 
 void log_cb(void *, int level, const char *msg) {
     /* Map all UxPlay levels to at least INFO so logcat shows them.
@@ -64,13 +75,14 @@ void cb_audio_process(void *, raop_ntp_t *, audio_decode_struct *data) {
         LOGI("audio ct changed: %u -> %u (len=%d)", last_ct, data->ct, data->data_len);
         last_ct = data->ct;
     }
-    if (data->ct == 2) {
-        fireplay_audio_push_alac(data->data, data->data_len);
-    } else if (data->ct == 8) {
-        fireplay_audio_push_aac_eld(data->data, data->data_len);
-    } else {
+    if (data->ct != 2 && data->ct != 8) {
         fireplay_stats::increment(Counter::AudioDropped);
+        return;
     }
+    if (playout::enqueue_audio(data->data, data->data_len, data->ct,
+                               media_time(data->ntp_time_local, data->ntp_time_remote))) return;
+    if (data->ct == 2) fireplay_audio_push_alac(data->data, data->data_len, 0);
+    else fireplay_audio_push_aac_eld(data->data, data->data_len, 0);
 }
 void cb_conn_init(void *) {
     fireplay_stats::connection_opened();
@@ -81,8 +93,13 @@ void cb_conn_destroy(void *) {
 }
 void cb_audio_start(void *) {
     fireplay_audio_init();
+    playout::start_audio(g_using_screen);
+}
+void cb_media_stopping(void *, bool audio, bool video) {
+    playout::cancel(audio, video);
 }
 void cb_media_end(void *, bool audio, bool video) {
+    playout::join(audio, video);
     if (audio) fireplay_audio_shutdown();
     if (video) {
         fireplay_video_shutdown();
@@ -92,9 +109,10 @@ void cb_media_end(void *, bool audio, bool video) {
 }
 void cb_video_process(void *, raop_ntp_t *, video_decode_struct *data) {
     if (!data || data->data_len <= 0) return;
-    fireplay_video_push_nal(data->data, data->data_len, data->ntp_time_local);
+    playout::enqueue_video(data->data, data->data_len,
+                           media_time(data->ntp_time_local, data->ntp_time_remote));
 }
-void cb_video_pause  (void *)                                                  {}
+void cb_video_pause  (void *)                                                  { playout::video_paused(); }
 void cb_video_resume (void *)                                                  {}
 void cb_conn_feedback(void *)                                                  {}
 void cb_conn_reset   (void *, int reason)                                      { LOGI("conn_reset reason=%d", reason); }
@@ -110,6 +128,7 @@ void cb_audio_stop_coverart_rendering(void *)                                  {
 void cb_audio_remote_control_id(void *, const char *, const char *)            {}
 void cb_audio_set_progress(void *, uint32_t *, uint32_t *, uint32_t *)         {}
 void cb_audio_get_format(void *, unsigned char *ct, unsigned short *spf, bool *usingScreen, bool *isMedia, uint64_t *audioFormat) {
+    g_using_screen = usingScreen && *usingScreen;
     /* Inputs are populated by UxPlay from iPhone's SETUP — log only, don't clobber. */
     LOGI("audio_get_format ct=%u spf=%u screen=%d media=%d fmt=0x%llx",
          ct?*ct:0, spf?*spf:0, usingScreen?*usingScreen:0, isMedia?*isMedia:0,
@@ -140,6 +159,8 @@ void cb_video_report_size(void *, float *width_source, float *height_source, flo
 void cb_mirror_video_running(void *, bool running) {
     fireplay_stats::mirroring(running);
     LOGI("mirror_video_running=%d", running);
+    if (running) playout::start_video();
+    else playout::cancel(false, true);
     if (running && g_video_idle_reported) {
         g_video_idle_reported = false;
         notify_main("onConnectionStart");
@@ -208,6 +229,7 @@ Java_org_fireplay_MainActivity_nativeStart(JNIEnv *env, jclass, jstring jname, j
     cb.conn_init = cb_conn_init;
     cb.conn_destroy = cb_conn_destroy;
     cb.audio_start = cb_audio_start;
+    cb.media_stopping = cb_media_stopping;
     cb.media_end = cb_media_end;
     cb.conn_teardown = cb_conn_teardown;
     cb.audio_flush = cb_audio_flush;
@@ -285,6 +307,7 @@ Java_org_fireplay_MainActivity_nativeStart(JNIEnv *env, jclass, jstring jname, j
     /* Enable HLS so iPhone's GET / probe is accepted. Also set video lang so
        airplay_video_init can register the HLS player. */
     raop_set_plist(g_raop, "hls", 1);
+    raop_set_plist(g_raop, "maxFPS", FIREPLAY_MAX_FPS);
     raop_set_lang(g_raop, "en");
     LOGI("HLS enabled");
 
@@ -303,6 +326,8 @@ Java_org_fireplay_MainActivity_nativeStop(JNIEnv *, jclass) {
     LOGI("nativeStop");
     if (g_raop) { raop_stop_httpd(g_raop); raop_destroy(g_raop); g_raop = nullptr; }
     if (g_dnssd) { dnssd_destroy(g_dnssd); g_dnssd = nullptr; }
+    playout::cancel(true, true);
+    playout::join(true, true);
     fireplay_video_shutdown();
     fireplay_stats::stop();
     g_logger = nullptr;
@@ -316,6 +341,21 @@ Java_org_fireplay_MainActivity_nativeSetSurface(JNIEnv *env, jclass, jobject sur
         if (anw) ANativeWindow_release(anw);  // renderer keeps its own ref
     } else {
         fireplay_video_set_surface(nullptr);
+    }
+}
+
+JNIEXPORT jchar JNICALL
+Java_org_fireplay_MainActivity_nativePlayoutMode(JNIEnv *, jclass) {
+    return playout::video_active() ? playout::mode() : 0;
+}
+
+JNIEXPORT void JNICALL
+Java_org_fireplay_MainActivity_nativeReportDisplay(JNIEnv *env, jclass, jfloat hz, jstring modes) {
+    if (!modes) return;
+    const char *description = env->GetStringUTFChars(modes, nullptr);
+    if (description) {
+        playout::display_information(hz, description);
+        env->ReleaseStringUTFChars(modes, description);
     }
 }
 

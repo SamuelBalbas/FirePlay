@@ -2,6 +2,7 @@
 #include "../lib-uxplay/httpd.c"
 
 static bool audio_stopped, video_stopped;
+static bool audio_cancelled, video_cancelled;
 static unsigned audio_ends, video_ends, both_ends, probes_closed;
 
 void logger_log(logger_t *logger, int level, const char *format, ...) {
@@ -19,9 +20,15 @@ void raop_ntp_destroy(raop_ntp_t *timing) { (void) timing; }
 
 static void ended(void *opaque, bool audio, bool video) {
     (void) opaque;
-    if (audio) { assert(audio_stopped); ++audio_ends; }
-    if (video) { assert(video_stopped); ++video_ends; }
+    if (audio) { assert(audio_cancelled && audio_stopped); ++audio_ends; }
+    if (video) { assert(video_cancelled && video_stopped); ++video_ends; }
     if (audio && video) ++both_ends;
+}
+
+static void stopping(void *opaque, bool audio, bool video) {
+    (void) opaque;
+    if (audio) { assert(!audio_stopped); audio_cancelled = true; }
+    if (video) { assert(!video_stopped); video_cancelled = true; }
 }
 
 static void remove_media(void *opaque) {
@@ -31,7 +38,7 @@ static void remove_media(void *opaque) {
 }
 
 int main(void) {
-    raop_t receiver = {.callbacks.media_end = ended};
+    raop_t receiver = {.callbacks = {.media_end = ended, .media_stopping = stopping}};
     raop_conn_t media = {.raop = &receiver, .audio_started = true, .video_started = true};
     media.raop_rtp = (raop_rtp_t *) &receiver;
     media.raop_rtp_mirror = (raop_rtp_mirror_t *) &receiver;
@@ -52,6 +59,7 @@ int main(void) {
     media.raop_rtp = (raop_rtp_t *) &receiver;
     media.raop_rtp_mirror = (raop_rtp_mirror_t *) &receiver;
     audio_stopped = video_stopped = false;
+    audio_cancelled = video_cancelled = false;
     raop_conn_t current = {.raop = &receiver};
     http_connection_t connections[] = {
         {.connected = 1, .socket_fd = -1, .user_data = &media, .type = CONNECTION_TYPE_RAOP},
