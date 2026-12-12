@@ -232,7 +232,11 @@ Java_org_fireplay_MainActivity_nativeStart(JNIEnv *env, jclass, jstring jname, j
     }
     LOGI("raop_init OK");
 
+#ifdef NDEBUG
+    raop_set_log_level(g_raop, LOGGER_INFO);
+#else
     raop_set_log_level(g_raop, LOGGER_DEBUG);
+#endif
     raop_set_log_callback(g_raop, log_cb, nullptr);
     LOGI("logger wired");
 
