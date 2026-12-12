@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Surface
@@ -20,6 +22,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     companion object {
         private const val TAG = "FirePlay"
+        private val mainHandler = Handler(Looper.getMainLooper())
         init { System.loadLibrary("fireplay") }
 
         @JvmStatic external fun nativeStart(name: String, airplayPort: Int, raopPort: Int, mac: String, pi: String, keyFile: String): Int
@@ -33,7 +36,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             instance?.runOnUiThread { instance?.splash?.visibility = View.GONE }
         }
         @JvmStatic fun onMediaIdle() {
-            instance?.runOnUiThread {
+            mainHandler.post {
                 instance?.splash?.visibility = View.VISIBLE
                 instance?.moveTaskToBack(true)
             }
@@ -43,16 +46,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         @JvmStatic
         fun onConnectionStart() {
-            val ctx = appContext ?: instance ?: return
-            Log.i(TAG, "onConnectionStart: launching Activity from ${ctx.javaClass.simpleName}")
-            val intent = Intent(ctx, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP
-                addCategory(Intent.CATEGORY_LAUNCHER)
-                action = Intent.ACTION_MAIN
+            mainHandler.post {
+                val ctx = appContext ?: instance ?: return@post
+                Log.i(TAG, "onConnectionStart: launching Activity from ${ctx.javaClass.simpleName}")
+                val intent = Intent(ctx, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    addCategory(Intent.CATEGORY_LAUNCHER)
+                    action = Intent.ACTION_MAIN
+                }
+                ctx.startActivity(intent)
             }
-            ctx.startActivity(intent)
         }
         var appContext: android.content.Context? = null
         var instance: MainActivity? = null
