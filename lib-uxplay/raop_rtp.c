@@ -666,7 +666,7 @@ raop_rtp_thread_udp(void *arg)
 }
 
 // Start rtp service, using two udp ports
-void
+bool
 raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsigned short *control_lport,
                      unsigned short *data_lport, unsigned char *ct, unsigned int *sr)
 {
@@ -678,7 +678,7 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
     MUTEX_LOCK(raop_rtp->run_mutex);
     if (raop_rtp->running || !raop_rtp->joined) {
         MUTEX_UNLOCK(raop_rtp->run_mutex);
-        return;
+        return false;
     }
 
     raop_rtp->ct = *ct;
@@ -695,16 +695,26 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
     if (raop_rtp_init_sockets(raop_rtp, use_ipv6) < 0) {
         logger_log(raop_rtp->logger, LOGGER_ERR, "raop_rtp initializing sockets failed");
         MUTEX_UNLOCK(raop_rtp->run_mutex);
-        return;
+        return false;
     }
-    *control_lport = raop_rtp->control_lport;
-    *data_lport = raop_rtp->data_lport;
     /* Create the thread and initialize running values */
     raop_rtp->running = 1;
     raop_rtp->joined = 0;
 
     THREAD_CREATE(raop_rtp->thread, raop_rtp_thread_udp, raop_rtp);
+    if (!raop_rtp->thread) {
+        CLOSESOCKET(raop_rtp->csock);
+        CLOSESOCKET(raop_rtp->dsock);
+        raop_rtp->csock = raop_rtp->dsock = -1;
+        raop_rtp->running = 0;
+        raop_rtp->joined = 1;
+        MUTEX_UNLOCK(raop_rtp->run_mutex);
+        return false;
+    }
+    *control_lport = raop_rtp->control_lport;
+    *data_lport = raop_rtp->data_lport;
     MUTEX_UNLOCK(raop_rtp->run_mutex);
+    return true;
 }
 
 void
@@ -818,10 +828,9 @@ raop_rtp_stop(raop_rtp_t *raop_rtp)
 {
     assert(raop_rtp);
 
-    /* Check that we are running and thread is not
-     * joined (should never be while still running) */
+    /* A producer may have exited on its own and still needs joining. */
     MUTEX_LOCK(raop_rtp->run_mutex);
-    if (!raop_rtp->running || raop_rtp->joined) {
+    if (raop_rtp->joined) {
         MUTEX_UNLOCK(raop_rtp->run_mutex);
         return;
     }

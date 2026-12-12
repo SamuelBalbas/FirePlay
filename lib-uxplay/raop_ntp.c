@@ -401,7 +401,7 @@ raop_ntp_thread(void *arg)
     return 0;
 }
 
-void
+bool
 raop_ntp_start(raop_ntp_t *raop_ntp, unsigned short *timing_lport)
 {
     logger_log(raop_ntp->logger, LOGGER_DEBUG, "raop_ntp starting time");
@@ -415,7 +415,7 @@ raop_ntp_start(raop_ntp_t *raop_ntp, unsigned short *timing_lport)
     MUTEX_LOCK(raop_ntp->run_mutex);
     if (raop_ntp->running || !raop_ntp->joined) {
         MUTEX_UNLOCK(raop_ntp->run_mutex);
-        return;
+        return false;
     }
 
     /* Initialize ports and sockets */
@@ -426,16 +426,25 @@ raop_ntp_start(raop_ntp_t *raop_ntp, unsigned short *timing_lport)
     if (raop_ntp_init_socket(raop_ntp, use_ipv6) < 0) {
         logger_log(raop_ntp->logger, LOGGER_ERR, "raop_ntp initializing timing socket failed");
         MUTEX_UNLOCK(raop_ntp->run_mutex);
-        return;
+        return false;
     }
-    *timing_lport = raop_ntp->timing_lport;
 
     /* Create the thread and initialize running values */
     raop_ntp->running = 1;
     raop_ntp->joined = 0;
     
     THREAD_CREATE(raop_ntp->thread, raop_ntp_thread, raop_ntp);
+    if (!raop_ntp->thread) {
+        CLOSESOCKET(raop_ntp->tsock);
+        raop_ntp->tsock = -1;
+        raop_ntp->running = 0;
+        raop_ntp->joined = 1;
+        MUTEX_UNLOCK(raop_ntp->run_mutex);
+        return false;
+    }
+    *timing_lport = raop_ntp->timing_lport;
     MUTEX_UNLOCK(raop_ntp->run_mutex);
+    return true;
 }
 
 void
@@ -443,10 +452,9 @@ raop_ntp_stop(raop_ntp_t *raop_ntp)
 {
     assert(raop_ntp);
 
-    /* Check that we are running and thread is not
-     * joined (should never be while still running) */
+    /* A producer may have exited on its own and still needs joining. */
     MUTEX_LOCK(raop_ntp->run_mutex);
-    if (!raop_ntp->running || raop_ntp->joined) {
+    if (raop_ntp->joined) {
         MUTEX_UNLOCK(raop_ntp->run_mutex);
         return;
     }
