@@ -5,6 +5,19 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] 2026-12-13
+
+First version of this fork: smooth video playback instead of low latency.
+
+* Play mirrored audio and video through a shared one-second buffer.
+* Show frames on a schedule and even out irregular cadence when the frame
+  rate can be recognised.
+* Make video follow the audio clock.
+* Publish a consistent receiver identity, shown as "FirePlay TV".
+* Fix codec startup retries, producer shutdown, repeated stream setup and
+  validation of incoming packet sizes.
+* Log playback statistics without device names, addresses or media content.
+
 ## [0.2.0] 2026-05-16
 
 Screen mirroring aspect ratio and multi-session fixes.
