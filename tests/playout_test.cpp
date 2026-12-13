@@ -1,6 +1,10 @@
 #include "buffered_audio_io.h"
 #include "compressed_queue.h"
+#include "phase_cadence.h"
 #include "playout_clock.h"
+#ifdef FIREPLAY_COMPARE_BASELINE
+#include "baseline_playout_clock.h"
+#endif
 
 #include <cassert>
 #include <chrono>
@@ -56,36 +60,117 @@ void check_clock() {
     puts("Audio: monotonic follower catches gradual DAC drift without a step above 0.5 ms");
 }
 
-void check_cadence(int hz) {
-    VideoCadence cadence;
-    const int64_t tick = kSecond / hz;
-    int64_t marked_error = 0, regularized_error = 0;
-    int64_t previous_marked = 0, previous_target = 0;
-    int64_t phase_minimum = 0, phase_maximum = 0;
-    for (int frame = 0; frame < 960; ++frame) {
-        const int64_t stamp = ((kSecond + frame * kFilmPeriod) / tick) * tick;
-        const int64_t marked = stamp + kDelay;
-        // Equivalent to changing presentation mode at the end of 20 s.
-        const bool regularized = frame >= 480;
-        const int64_t target = cadence.target(stamp, marked, regularized);
-        if (!regularized) assert(target == marked);
-        if (frame == 480) assert(std::abs(target - marked) <= 25 * kMs && target > previous_target);
-        if (frame > 500) {
-            marked_error += std::abs(marked - previous_marked - kFilmPeriod);
-            regularized_error += std::abs(target - previous_target - kFilmPeriod);
-            phase_minimum = std::min(phase_minimum, target - marked);
-            phase_maximum = std::max(phase_maximum, target - marked);
+void check_cadence() {
+    const auto run_film = [](bool bursts) {
+        PhaseCadence cadence;
+        constexpr int64_t tick = 33333333;
+        constexpr int n = 1200;
+        std::array<bool, n> captured{};
+        for (int frame = 0; frame * kFilmPeriod / tick < n - 2; ++frame) {
+            captured[(frame * kFilmPeriod + tick - 1) / tick] = true;
         }
-        previous_marked = marked;
-        previous_target = target;
+#ifdef FIREPLAY_COMPARE_BASELINE
+        const auto first_content = captured;
+        fireplay_baseline::VideoCadence baseline;
+        int content_intervals = 0, baseline_in_range = 0, beta_in_range = 0;
+        int64_t last_baseline_content = 0, last_beta_content = 0;
+        int64_t baseline_max_shift = 0, beta_max_shift = 0;
+#endif
+        uint32_t random = 51543;
+        for (int chosen = 35; chosen < n;) {
+            while (chosen < n && captured[chosen]) ++chosen;
+            if (chosen < n) captured[chosen] = true;
+            random = random * 1664525u + 1013904223u;
+            chosen += 31 + random % 28;
+        }
+        if (bursts) {
+            for (int i = 250; i < 310; ++i) captured[i] = true;
+            for (int i = 430; i < 520; ++i) captured[i] = true;
+            for (int i = 675; i < 820; ++i) captured[i] = i % 17 != 0;
+        }
+        int first_count = 0, on_target = 0, extras = 0, faster = 0, holes = 0, input = 0;
+        int64_t last_first = 0, last_target = 0;
+        bool recovered = false, stable_after_short_burst = false;
+        for (int i = 0; i < n; ++i) {
+            if (!captured[i]) continue;
+            ++input;
+            const auto time = kSecond + i * tick + ((i % 5) - 2) * 110000;
+            const auto marked = time + kDelay;
+            const auto value = cadence.target(time, marked);
+#ifdef FIREPLAY_COMPARE_BASELINE
+            const auto stable_target = baseline.target(time, marked, true);
+            baseline_max_shift = std::max(baseline_max_shift, std::abs(stable_target - marked));
+            beta_max_shift = std::max(beta_max_shift, std::abs(value.target - marked));
+            if (i >= 100 && first_content[i]) {
+                if (last_beta_content) {
+                    ++content_intervals;
+                    const auto baseline_gap = stable_target - last_baseline_content;
+                    const auto beta_gap = value.target - last_beta_content;
+                    baseline_in_range += baseline_gap >= 38 * kMs && baseline_gap <= 45 * kMs;
+                    beta_in_range += beta_gap >= 38 * kMs && beta_gap <= 45 * kMs;
+                }
+                last_baseline_content = stable_target;
+                last_beta_content = value.target;
+            }
+#endif
+            assert(value.target > last_target && std::abs(value.target - marked) < 40 * kMs);
+            last_target = value.target;
+            extras += value.extra;
+            holes += value.empty_slots;
+            faster += value.period && value.period < 35000000;
+            if (value.period >= 41500000 && i > 920) recovered = true;
+            if (i == 306) stable_after_short_burst = value.period >= 41500000;
+            if (i < 100) continue;
+            if (value.changed) last_first = 0;
+            if (!value.first) continue;
+            if (last_first) {
+                ++first_count;
+                const auto interval = value.target - last_first;
+                on_target += interval >= 38 * kMs && interval <= 45 * kMs;
+            }
+            last_first = value.target;
+        }
+        const double percent = 100.0 * on_target / first_count;
+        std::printf("Film at 23.976 over 30 Hz (%s): %d/%d first-slot intervals 38-45 ms (%.2f%%), %d extras, %d gaps, %d faster, %d captures\n",
+                    bursts ? "extras and bursts" : "isolated random extras", on_target, first_count, percent, extras, holes, faster, input);
+        assert(recovered && extras > 0 && first_count > 100);
+#ifdef FIREPLAY_COMPARE_BASELINE
+        std::printf("Same known first content captures: stable %d/%d (%.2f%%), beta %d/%d (%.2f%%). "
+                    "Max absolute stamp shift %.3f / %.3f ms (stable / beta)\n",
+                    baseline_in_range, content_intervals, 100.0 * baseline_in_range / content_intervals,
+                    beta_in_range, content_intervals, 100.0 * beta_in_range / content_intervals,
+                    static_cast<double>(baseline_max_shift) / kMs, static_cast<double>(beta_max_shift) / kMs);
+#endif
+        if (!bursts) assert(percent >= 95.0);
+        if (bursts) assert(faster > 0 && stable_after_short_burst);
+    };
+    run_film(false);
+    run_film(true);
+
+    for (const int64_t period : {40000000LL, 33366667LL}) {
+        PhaseCadence cadence;
+        CadenceSample output{};
+        for (int frame = 0; frame < 170; ++frame) {
+            const auto time = kSecond + frame * period;
+            output = cadence.target(time, time + kDelay);
+        }
+        assert(std::abs(output.period - period) < 100000 && output.first);
+        const auto repeated = kSecond + 169 * period;
+        const auto extra = cadence.target(repeated, repeated + kDelay + kMs);
+        assert(extra.extra && !extra.changed && extra.target > output.target);
+        const auto gap = kSecond + 173 * period;
+        output = cadence.target(gap, gap + kDelay);
+        assert(output.period == 0 && output.changed);
     }
-    assert(regularized_error < marked_error / 4);
-    assert(phase_minimum >= -25 * kMs && phase_maximum <= 25 * kMs);
-    const auto vfr = previous_marked + 150 * kMs;
-    assert(cadence.target(vfr - kDelay, vfr, true) == vfr);
-    std::printf("Cadence: 23.976 fps captured at %d Hz, interval error %lld -> %lld us, bounded phase; VFR fallback\n",
-                hz, static_cast<long long>(marked_error / 459 / 1000),
-                static_cast<long long>(regularized_error / 459 / 1000));
+    PhaseCadence vfr;
+    int64_t time = kSecond;
+    int locked = 0;
+    for (int i = 0; i < 300; ++i) {
+        time += (26 + (i * 13 + i * i) % 35) * kMs;
+        locked += vfr.target(time, time + kDelay).period != 0;
+    }
+    assert(!locked);
+    puts("Grid: clean 25 and 29.97 Hz, large gaps and irregular timestamps");
 }
 
 void check_queues() {
@@ -172,8 +257,8 @@ void check_buffered_audio() {
 
 int main() {
     check_clock();
-    check_cadence(30);
-    check_cadence(60);
+    check_cadence();
+
     check_queues();
     check_buffered_audio();
 }

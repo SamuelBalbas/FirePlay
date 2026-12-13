@@ -32,10 +32,11 @@ class PlayoutClock {
 public:
     Deadline map(MediaTime t, int64_t delay, int64_t nominal_step) {
         const bool valid = t.remote > 0 && t.local > 0;
-        const bool unordered = valid && last_remote_ && t.remote <= last_remote_;
+        const bool unordered = valid && last_remote_ && t.remote < last_remote_;
+        const bool repeated = valid && last_remote_ && t.remote == last_remote_;
         bool jump = false;
         int64_t at = t.arrival + delay;
-        if (valid && !unordered) {
+        if (valid && !unordered && !repeated) {
             const auto realtime_offset = t.realtime - t.arrival;
             const auto observed = t.local - t.remote - realtime_offset;
             if (!anchored_) {
@@ -70,6 +71,8 @@ public:
             observed_ = observed;
             realtime_offset_ = realtime_offset;
             last_remote_ = t.remote;
+        } else if (repeated) {
+            at = last_at_;
         } else if (last_at_) {
             const auto elapsed = t.arrival - last_arrival_;
             at = last_at_ + (elapsed > kClockJump ? elapsed : nominal_step);
@@ -91,66 +94,6 @@ private:
     int64_t last_at_ = 0;
     int64_t last_arrival_ = 0;
     bool anchored_ = false;
-};
-
-// The fit is relative to timestamps, so dropped/repeated source images or
-// sustained VFR cannot push video farther and farther away from audio.
-class VideoCadence {
-public:
-    int64_t target(int64_t source, int64_t marked, bool regularized) {
-        if (source <= 0 || (last_source_ && (source <= last_source_ || source - last_source_ > 90 * kMs))) {
-            reset();
-        }
-        last_source_ = source;
-        if (source <= 0) return marked;
-        history_[cursor_] = source;
-        cursor_ = (cursor_ + 1) % history_.size();
-        count_ = std::min(count_ + 1, history_.size());
-        int64_t period = count_ == history_.size() ? fit_period() : 0;
-        if (!regularized || !period) {
-            last_target_ = marked;
-            phase_error_ = 0;
-            return marked;
-        }
-        // The fit is bounded to one capture tick and gently nudged towards
-        // the source clock, which limits long-run drift across A/B switches.
-        const auto predicted = last_target_ ? last_target_ + period : marked;
-        const auto target = std::clamp(predicted - std::clamp(phase_error_ / 16, -kClockStep, kClockStep),
-                                       marked - 25 * kMs, marked + 25 * kMs);
-        phase_error_ = (phase_error_ * 15 + target - marked) / 16;
-        last_target_ = target;
-        return target;
-    }
-
-    void reset() { *this = {}; }
-
-private:
-    int64_t fit_period() const {
-        const auto first = history_[cursor_];
-        const auto last = history_[(cursor_ + history_.size() - 1) % history_.size()];
-        const auto mean = (last - first) / static_cast<int64_t>(history_.size() - 1);
-        // Use the nearest common playback rate. 23.976 is preferred for the
-        // 24 fps family, whose exact rate cannot be resolved over this window.
-        constexpr int64_t periods[] = {41708333, 40000000, 33366667, 20000000, 16683333};
-        const int64_t *period = std::min_element(std::begin(periods), std::end(periods),
-            [mean](int64_t a, int64_t b) { return std::llabs(a - mean) < std::llabs(b - mean); });
-        if (std::llabs(*period - mean) > 1600000) return 0;
-        int64_t min_residual = 0, max_residual = 0;
-        for (size_t i = 1; i < history_.size(); ++i) {
-            const auto residual = history_[(cursor_ + i) % history_.size()] - first -
-                                  static_cast<int64_t>(i) * *period;
-            min_residual = std::min(min_residual, residual);
-            max_residual = std::max(max_residual, residual);
-        }
-        return max_residual - min_residual <= 38 * kMs ? *period : 0;
-    }
-
-    std::array<int64_t, 49> history_{};
-    size_t cursor_ = 0;
-    size_t count_ = 0;
-    int64_t last_source_ = 0;
-    int64_t last_target_ = 0;
-    int64_t phase_error_ = 0;
 };
 
 class AudioFollower {

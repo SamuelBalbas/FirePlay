@@ -2,6 +2,7 @@
 
 #include "audio_renderer_aaudio.h"
 #include "compressed_queue.h"
+#include "phase_cadence.h"
 #include "stats.h"
 #include "video_renderer_mediacodec.h"
 
@@ -45,7 +46,7 @@ struct AudioMapper {
 struct VideoMapper {
     std::mutex mutex;
     PlayoutClock clock;
-    VideoCadence cadence;
+    PhaseCadence cadence;
     AudioFollower follower;
     int64_t last_target = 0;
 } video_mapping;
@@ -57,12 +58,12 @@ struct Threads {
 };
 
 struct Histogram {
+    static constexpr int64_t default_bounds[] = {25 * kMs, 41500000, 58500000, 75 * kMs, 91500000};
     std::array<unsigned, 6> buckets{};
     int64_t last = 0;
-    void add(int64_t time) {
+    void add(int64_t time, const int64_t (&bounds)[5] = default_bounds) {
         if (time <= 0) return;
         if (last > 0 && time > last) {
-            constexpr int64_t bounds[] = {25 * kMs, 41500000, 58500000, 75 * kMs, 91500000};
             const auto idx = std::upper_bound(std::begin(bounds), std::end(bounds), time - last) -
                              std::begin(bounds);
             ++buckets[idx];
@@ -72,10 +73,12 @@ struct Histogram {
 };
 
 struct Measurements {
-    Histogram source, arrival, target;
+    Histogram source, arrival, target, slot_first;
     uint64_t waits = 0, wait_us = 0, audio_dropped = 0, audio_codec_waits = 0;
     uint64_t video_flushed = 0, audio_flushed = 0, late = 0, omitted = 0;
     uint64_t reanchored = 0, unordered = 0, arrival_late = 0;
+    uint64_t captures_extra = 0, slots_empty = 0, grid_changes = 0;
+    int64_t grid_period_ns = 0;
     int64_t arrival_late_max_us = 0;
     uint64_t margin_count = 0;
     int64_t margin_sum_us = 0, margin_min_us = 0;
@@ -130,7 +133,8 @@ void start_video() {
     {
         std::lock_guard<std::mutex> lock(metrics_mutex);
         display_recorded = false;
-        metrics.source = metrics.arrival = metrics.target = {};
+        metrics.source = metrics.arrival = metrics.target = metrics.slot_first = {};
+        metrics.grid_period_ns = 0;
     }
     video_follow_ns = 0;
     video_queue.start();
@@ -191,6 +195,7 @@ bool enqueue_audio(const uint8_t *data, size_t size, int codec, MediaTime time) 
 
 void enqueue_video(const uint8_t *data, size_t size, MediaTime time) {
     Deadline deadline;
+    CadenceSample cadence{};
     {
         std::lock_guard<std::mutex> lock(video_mapping.mutex);
         deadline = video_mapping.clock.map(time, kDelay, 33333333);
@@ -199,8 +204,8 @@ void enqueue_video(const uint8_t *data, size_t size, MediaTime time) {
         const auto drift_ns = video_mapping.follower.step(valid_audio, audio_error_ns.load());
         video_follow_ns = drift_ns;
         if (deadline.reanchored) video_mapping.cadence.reset();
-        deadline.at = video_mapping.cadence.target(time.remote, deadline.at, true) +
-                      drift_ns;
+        cadence = video_mapping.cadence.target(deadline.unordered ? 0 : time.remote, deadline.at);
+        deadline.at = cadence.target + drift_ns;
         if (video_mapping.last_target) deadline.at = std::max(deadline.at, video_mapping.last_target + kMs);
         video_mapping.last_target = deadline.at;
     }
@@ -222,6 +227,15 @@ void enqueue_video(const uint8_t *data, size_t size, MediaTime time) {
     metrics.source.add(time.remote);
     metrics.arrival.add(time.arrival);
     metrics.target.add(deadline.at);
+    if (cadence.changed || cadence.period != metrics.grid_period_ns) {
+        ++metrics.grid_changes;
+        metrics.slot_first.last = 0;
+    }
+    metrics.grid_period_ns = cadence.period;
+    metrics.captures_extra += cadence.extra;
+    metrics.slots_empty += cadence.empty_slots;
+    static constexpr int64_t slot_bounds[] = {38 * kMs, 45 * kMs + 1, 55 * kMs, 70 * kMs, 90 * kMs};
+    if (cadence.first) metrics.slot_first.add(deadline.at, slot_bounds);
 }
 
 bool wait_audio(int64_t deadline_ns) {
@@ -290,6 +304,8 @@ void report(bool final) {
         metrics.source.last = current.source.last;
         metrics.arrival.last = current.arrival.last;
         metrics.target.last = current.target.last;
+        metrics.slot_first.last = current.slot_first.last;
+        metrics.grid_period_ns = current.grid_period_ns;
     }
     const auto video = video_queue.depth();
     const auto audio = audio_queue.depth();
@@ -297,10 +313,13 @@ void report(bool final) {
     const auto source = current.source.buckets;
     const auto arrival = current.arrival.buckets;
     const auto target = current.target.buckets;
+    const auto slot = current.slot_first.buckets;
     char line[1536];
     const auto size = std::snprintf(line, sizeof(line),
         "mode=B kind=playout max_fps=%d delay_ms=%d"
         " stamp_hist=%u,%u,%u,%u,%u,%u arrival_hist=%u,%u,%u,%u,%u,%u target_hist=%u,%u,%u,%u,%u,%u"
+        " grid_period_us=%" PRId64 " captures_extra=%" PRIu64 " slots_empty=%" PRIu64
+        " grid_changes=%" PRIu64 " slot_first_hist=%u,%u,%u,%u,%u,%u"
         " vb_ms=%" PRId64 " vb_bytes=%zu ab_ms=%" PRId64 " ab_bytes=%zu"
         " waits=%" PRIu64 " wait_us=%" PRIu64 " v_flush=%" PRIu64 " a_flush=%" PRIu64
         " a_overflow=%" PRIu64 " a_codec_wait=%" PRIu64 " late=%" PRIu64 " omitted=%" PRIu64
@@ -312,6 +331,8 @@ void report(bool final) {
         source[0], source[1], source[2], source[3], source[4], source[5],
         arrival[0], arrival[1], arrival[2], arrival[3], arrival[4], arrival[5],
         target[0], target[1], target[2], target[3], target[4], target[5],
+        current.grid_period_ns / 1000, current.captures_extra, current.slots_empty, current.grid_changes,
+        slot[0], slot[1], slot[2], slot[3], slot[4], slot[5],
         video.span_ns / kMs, video.bytes, audio.span_ns / kMs, audio.bytes,
         current.waits, current.wait_us, current.video_flushed, current.audio_flushed,
         current.audio_dropped, current.audio_codec_waits, current.late, current.omitted,
