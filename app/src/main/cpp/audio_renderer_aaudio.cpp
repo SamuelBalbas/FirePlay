@@ -3,6 +3,7 @@
 //   - Photos/Video (ct=8 AAC-ELD): decoded by Android MediaCodec, pushed to AAudio.
 
 #include "audio_renderer_aaudio.h"
+#include "audio_startup_lead.h"
 #include "buffered_audio_io.h"
 #include "stats.h"
 #include "playout.h"
@@ -46,6 +47,8 @@ bool g_aac_started = false;
 std::thread g_aac_drain;
 std::atomic<bool> g_aac_drain_run{false};
 std::atomic<int64_t> g_previous_pcm_target{0};
+std::mutex g_audio_startup_lock;
+fireplay::AudioStartupLead g_audio_startup;
 std::mutex g_audio_pts_lock;
 struct AacDeadline { int64_t pts = 0, target = 0; };
 std::array<AacDeadline, 256> g_aac_deadlines{};
@@ -69,18 +72,33 @@ int64_t take_aac_target(int64_t pts) {
     return 0;
 }
 
-bool audio_presentation(int64_t next_frame, int64_t &audible_ns) {
+bool audio_presentation(int64_t next_frame, int64_t &audible_ns, bool require_played = false) {
     int64_t played = 0, timestamp = 0;
     if (AAudioStream_getTimestamp(g_stream, CLOCK_MONOTONIC, &played, &timestamp) != AAUDIO_OK) {
         return false;
     }
     const int32_t rate = AAudioStream_getSampleRate(g_stream);
     const auto now = stats::monotonic_ns();
-    if (rate <= 0 || timestamp <= 0 || std::abs(now - timestamp) > fireplay::kSecond) return false;
+    if (rate <= 0 || timestamp <= 0 || std::abs(now - timestamp) > fireplay::kSecond ||
+        (require_played && played < next_frame)) return false;
     const auto samples = next_frame - played;
     if (std::abs(samples) > static_cast<int64_t>(rate) * 2) return false;
     audible_ns = timestamp + samples * fireplay::kSecond / rate;
     return true;
+}
+
+void measure_startup_lead(int64_t before_frame, int64_t write_ns) {
+    std::optional<int> measured;
+    {
+        std::lock_guard<std::mutex> lock(g_audio_startup_lock);
+        g_audio_startup.first_write(before_frame, write_ns);
+        const auto first_frame = g_audio_startup.frame_to_measure(stats::monotonic_ns());
+        int64_t first_audible = 0;
+        if (first_frame && audio_presentation(*first_frame, first_audible, true)) {
+            measured = g_audio_startup.measure_ms(first_audible);
+        }
+    }
+    if (measured) playout::audio_startup_observed(*measured);
 }
 
 const uint8_t kAlacCookie[] = {
@@ -125,7 +143,9 @@ void write_pcm(const void *pcm, int frames, int64_t target_ns) {
         const auto now = stats::monotonic_ns();
         int64_t audible = now;
         const bool timestamp_valid = audio_presentation(before_frame, audible);
-        const auto lead = timestamp_valid ? std::max<int64_t>(0, audible - now) : 0;
+        const auto hardware_lead = timestamp_valid ? std::max<int64_t>(0, audible - now) : 0;
+        const auto lead = (!previous || !timestamp_valid)
+            ? std::max(hardware_lead, playout::audio_startup_lead_ns()) : hardware_lead;
         // Establish the requested phase once, then let the device consume
         // continuous PCM. Re-establish it after a genuine media gap.
         if ((!previous || target_ns - previous > 80 * fireplay::kMs) &&
@@ -139,6 +159,7 @@ void write_pcm(const void *pcm, int frames, int64_t target_ns) {
         else if (written < remaining) stats::increment(Counter::AudioShortWrite);
         return written;
     };
+    const auto write_ns = target_ns ? stats::monotonic_ns() : 0;
     const auto written = target_ns
         ? fireplay::write_buffered_pcm(frames, write, playout::audio_active, [] {
             return playout::wait_audio(stats::monotonic_ns() + 2 * fireplay::kMs);
@@ -148,6 +169,7 @@ void write_pcm(const void *pcm, int frames, int64_t target_ns) {
     const auto total_read = AAudioStream_getFramesRead(g_stream);
     stats::audio_level(total_written - total_read, AAudioStream_getXRunCount(g_stream));
     if (target_ns && written > 0) {
+        measure_startup_lead(before_frame, write_ns);
         int64_t first_audible = 0, next_audible = 0;
         if (audio_presentation(before_frame, first_audible) && audio_presentation(total_written, next_audible)) {
             playout::audio_sample(first_audible - target_ns,
@@ -234,6 +256,10 @@ void fireplay_audio_shutdown() {
         g_aac_deadline_slot = 0;
     }
     g_previous_pcm_target = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_audio_startup_lock);
+        g_audio_startup = {};
+    }
     if (g_stream) {
         AAudioStream_requestStop(g_stream);
         AAudioStream_close(g_stream);

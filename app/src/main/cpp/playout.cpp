@@ -1,6 +1,7 @@
 #include "playout.h"
 
 #include "audio_renderer_aaudio.h"
+#include "audio_startup_lead.h"
 #include "compressed_queue.h"
 #include "phase_cadence.h"
 #include "stats.h"
@@ -17,6 +18,8 @@
 #include <mutex>
 #include <thread>
 
+void persist_audio_startup_lead(int milliseconds);
+
 namespace fireplay::playout {
 namespace {
 
@@ -32,6 +35,9 @@ std::atomic<bool> video_running{false};
 std::atomic<bool> audio_running{false};
 std::atomic<bool> screen_audio{false};
 std::atomic<int64_t> audio_lead_ns{0};
+std::atomic<int> startup_config_ms{kDefaultStartupLeadMs};
+std::atomic<int> startup_used_ms{kDefaultStartupLeadMs};
+std::atomic<int> startup_observed_ms{-1};
 std::atomic<int64_t> audio_error_ns{0};
 std::atomic<int64_t> video_follow_ns{0};
 std::atomic<int64_t> audio_sample_ns{0};
@@ -92,7 +98,7 @@ Threads threads;
 void audio_loop() {
     CompressedUnit unit;
     while (audio_queue.take(unit, fireplay_stats::monotonic_ns,
-                            [] { return std::clamp(audio_lead_ns.load(), 5 * kMs, 350 * kMs) + kAudioDecodeLead; })) {
+                            [] { return std::clamp(audio_lead_ns.load(), 5 * kMs, 400 * kMs) + kAudioDecodeLead; })) {
         if (unit.codec == 2) fireplay_audio_push_alac(unit.bytes.data(), unit.bytes.size(), unit.deadline);
         else fireplay_audio_push_aac_eld(unit.bytes.data(), unit.bytes.size(), unit.deadline);
     }
@@ -115,7 +121,9 @@ void start_audio(bool using_screen) {
     }
     audio_sample_ns = 0;
     audio_error_ns = 0;
-    audio_lead_ns = 0;
+    startup_used_ms = startup_config_ms.load();
+    startup_observed_ms = -1;
+    audio_lead_ns = audio_startup_lead_ns();
     screen_audio = using_screen;
     audio_queue.start();
     audio_running = true;
@@ -253,6 +261,18 @@ void audio_codec_wait() {
     ++metrics.audio_codec_waits;
 }
 
+void set_audio_startup_lead(int milliseconds) {
+    startup_config_ms = std::clamp(milliseconds, 0, kMaxStartupLeadMs);
+}
+
+int64_t audio_startup_lead_ns() { return startup_used_ms.load() * kMs; }
+
+void audio_startup_observed(int milliseconds) {
+    startup_observed_ms = milliseconds;
+    set_audio_startup_lead(milliseconds);
+    persist_audio_startup_lead(milliseconds);
+}
+
 void audio_sample(int64_t error_ns, int64_t lead_ns) {
     audio_lead_ns = lead_ns;
     audio_error_ns = error_ns;
@@ -326,7 +346,7 @@ void report(bool final) {
         " arrival_late=%" PRIu64 " arrival_late_max_us=%" PRId64
         " margin_mean_us=%" PRId64 " margin_min_us=%" PRId64 " reanchors=%" PRIu64 " unordered=%" PRIu64
         " audio_error_us=%" PRId64 " video_follow_us=%" PRId64 " av_estimate_us=%" PRId64
-        " audio_timestamp=%d%s",
+        " audio_timestamp=%d a_start_lead_ms=%d a_start_measured_ms=%d%s",
         FIREPLAY_MAX_FPS, FIREPLAY_BUFFER_MS,
         source[0], source[1], source[2], source[3], source[4], source[5],
         arrival[0], arrival[1], arrival[2], arrival[3], arrival[4], arrival[5],
@@ -341,6 +361,7 @@ void report(bool final) {
         current.margin_min_us, current.reanchored, current.unordered, audio_error_ns.load() / 1000,
         video_follow_ns.load() / 1000, (audio_error_ns.load() - video_follow_ns.load()) / 1000,
         static_cast<int>(audio_active() && audio_sample_ns.load() && now - audio_sample_ns.load() < kSecond),
+        startup_used_ms.load(), startup_observed_ms.load(),
         final ? " final=1" : "");
     const char *fallback = "mode=B kind=playout truncated=1";
     __android_log_write(ANDROID_LOG_INFO, kTag, size >= 0 && static_cast<size_t>(size) < sizeof(line)

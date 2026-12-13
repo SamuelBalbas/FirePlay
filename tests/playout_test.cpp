@@ -1,3 +1,4 @@
+#include "audio_startup_lead.h"
 #include "buffered_audio_io.h"
 #include "compressed_queue.h"
 #include "phase_cadence.h"
@@ -173,6 +174,52 @@ void check_cadence() {
     puts("Grid: clean 25 and 29.97 Hz, large gaps and irregular timestamps");
 }
 
+void check_audio_startup() {
+    AudioStartupLead calibration;
+    assert(!calibration.frame_to_measure(kSecond));
+    calibration.first_write(0, kSecond);
+    calibration.first_write(480, 2 * kSecond);
+    assert(calibration.frame_to_measure(kSecond + 210 * kMs) == 0);
+    assert(calibration.measure_ms(kSecond + 193 * kMs) == 193);
+    assert(!calibration.frame_to_measure(kSecond + 220 * kMs));
+    calibration = {};
+    calibration.first_write(5, kSecond);
+    assert(calibration.measure_ms(kSecond + 480 * kMs) == 400);
+    calibration = {};
+    calibration.first_write(5, kSecond);
+    assert(!calibration.measure_ms(kSecond - kMs));
+
+    const auto run = [](auto &follower, int64_t error_ms) {
+        int frames_to_40 = -1, frames_to_5 = -1;
+        for (int frame = 0; frame < 1000; ++frame) {
+            const auto offset = frame == 0 ? 0 : follower.step(true, error_ms * kMs);
+            const auto remaining = std::abs(error_ms * kMs - offset);
+            if (frames_to_40 < 0 && remaining <= 40 * kMs) frames_to_40 = frame;
+            if (remaining <= 5 * kMs) {
+                frames_to_5 = frame;
+                break;
+            }
+        }
+        assert(frames_to_40 >= 0 && frames_to_5 >= 0);
+        return std::array<int, 2>{frames_to_40, frames_to_5};
+    };
+    for (const int64_t hardware_ms : {193, 290}) {
+        AudioFollower beta;
+        const auto times = run(beta, hardware_ms - kDefaultStartupLeadMs);
+        assert(hardware_ms != 193 || times[1] == 0);
+        assert(hardware_ms != 290 || times[0] == 15);
+        std::printf("Startup model at %lld ms output delay: beta reaches <=40 / <=5 ms in %.3f / %.3f s",
+                    static_cast<long long>(hardware_ms), times[0] * kFilmPeriod / 1e9, times[1] * kFilmPeriod / 1e9);
+#ifdef FIREPLAY_COMPARE_BASELINE
+        fireplay_baseline::AudioFollower stable;
+        const auto stable_times = run(stable, hardware_ms);
+        std::printf(", stable %.3f / %.3f s", stable_times[0] * kFilmPeriod / 1e9,
+                    stable_times[1] * kFilmPeriod / 1e9);
+#endif
+        std::puts(" (simulated, after first timestamp)");
+    }
+}
+
 void check_queues() {
     using namespace std::chrono_literals;
     const uint8_t bytes[] = {1, 2, 3};
@@ -258,6 +305,7 @@ void check_buffered_audio() {
 int main() {
     check_clock();
     check_cadence();
+    check_audio_startup();
 
     check_queues();
     check_buffered_audio();

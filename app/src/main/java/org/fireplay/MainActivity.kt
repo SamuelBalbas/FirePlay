@@ -31,14 +31,23 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     companion object {
         private const val TAG = "FirePlay"
         private val mainHandler = Handler(Looper.getMainLooper())
+        const val AUDIO_STARTUP_LEAD_MS = "audio_startup_lead_ms"
         init { System.loadLibrary("fireplay") }
 
-        @JvmStatic external fun nativeStart(name: String, airplayPort: Int, raopPort: Int, mac: String, pi: String, keyFile: String): Int
+        @JvmStatic external fun nativeStart(name: String, airplayPort: Int, raopPort: Int,
+            mac: String, pi: String, keyFile: String, startupLeadMs: Int): Int
         @JvmStatic external fun nativeStop()
         @JvmStatic external fun nativeSetSurface(surface: Surface?)
         @JvmStatic external fun nativeReportDisplay(refreshRate: Float, modes: String)
         @JvmStatic external fun nativeGetTxtRecordsAirplay(): Map<String, String>
         @JvmStatic external fun nativeGetTxtRecordsRaop(): Map<String, String>
+
+        @JvmStatic fun saveAudioStartupLead(milliseconds: Int) {
+            mainHandler.post {
+                appContext?.getSharedPreferences("fireplay", android.content.Context.MODE_PRIVATE)?.edit()
+                    ?.putInt(AUDIO_STARTUP_LEAD_MS, milliseconds.coerceIn(0, 400))?.apply()
+            }
+        }
 
         // Renderer notifies us when first video frame renders so we hide splash.
         @JvmStatic fun onFirstFrame() {

@@ -43,8 +43,10 @@ class FirePlayService : Service() {
         if (!started) {
             val identity = loadIdentity() ?: return START_STICKY
             val keyFile = filesDir.resolve(identity.keyName()).absolutePath
+            val startupLeadMs = getSharedPreferences("fireplay", MODE_PRIVATE)
+                .getInt(MainActivity.AUDIO_STARTUP_LEAD_MS, 190).coerceIn(0, 400)
             started = MainActivity.nativeStart(ReceiverIdentity.NAME, AIRPLAY_PORT, RAOP_PORT,
-                identity.mac, identity.pi, keyFile) >= 0
+                identity.mac, identity.pi, keyFile, startupLeadMs) >= 0
             if (started) Thread { startJmdns(identity) }.start()
         }
         return START_STICKY

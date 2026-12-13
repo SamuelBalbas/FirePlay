@@ -30,6 +30,17 @@ extern void notify_main(const char *method);
 
 JavaVM *g_jvm = nullptr;
 jclass  g_main_class = nullptr;
+
+void persist_audio_startup_lead(int milliseconds) {
+    if (!g_jvm || !g_main_class) return;
+    JNIEnv *env = nullptr;
+    const bool attached = g_jvm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK;
+    if (attached && g_jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+    jmethodID method = env->GetStaticMethodID(g_main_class, "saveAudioStartupLead", "(I)V");
+    if (method) env->CallStaticVoidMethod(g_main_class, method, static_cast<jint>(milliseconds));
+    if (attached) g_jvm->DetachCurrentThread();
+}
+
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
     g_jvm = vm;
     JNIEnv *env = nullptr;
@@ -199,7 +210,7 @@ static char g_pi_str[64] = "00000000-0000-0000-0000-000000000000";
 static char g_keyfile[512] = "";
 
 JNIEXPORT jint JNICALL
-Java_org_fireplay_MainActivity_nativeStart(JNIEnv *env, jclass, jstring jname, jint airplayPort, jint raopPort, jstring jmac, jstring jpi, jstring jkeyfile) {
+Java_org_fireplay_MainActivity_nativeStart(JNIEnv *env, jclass, jstring jname, jint airplayPort, jint raopPort, jstring jmac, jstring jpi, jstring jkeyfile, jint startupLeadMs) {
     const char *name = env->GetStringUTFChars(jname, nullptr);
     const char *mac  = env->GetStringUTFChars(jmac, nullptr);
     const char *pi   = env->GetStringUTFChars(jpi, nullptr);
@@ -259,6 +270,7 @@ Java_org_fireplay_MainActivity_nativeStart(JNIEnv *env, jclass, jstring jname, j
     cb.on_video_acquire_playback_info = cb_on_video_acquire_playback_info;
     cb.on_video_playlist_remove = cb_on_video_playlist_remove;
 
+    playout::set_audio_startup_lead(startupLeadMs);
     LOGI("calling raop_init");
     g_raop = raop_init(&cb);
     if (!g_raop) {

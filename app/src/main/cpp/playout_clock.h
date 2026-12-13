@@ -100,12 +100,21 @@ class AudioFollower {
 public:
     int64_t step(bool valid, int64_t audible_error) {
         const int64_t wanted = valid ? std::clamp(audible_error, -kClockJump, kClockJump) : 0;
-        correction_ += std::clamp(wanted - correction_, -kClockStep, kClockStep);
+        const auto difference = wanted - correction_;
+        if (valid && !seen_audio_) {
+            seen_audio_ = true;
+            catching_up_ = std::abs(difference) > 40 * kMs;
+        }
+        if (valid && std::abs(difference) <= 40 * kMs) catching_up_ = false;
+        const auto step = valid && catching_up_ ? 4 * kMs : kClockStep;
+        correction_ += std::clamp(difference, -step, step);
         return correction_;
     }
 
 private:
     int64_t correction_ = 0;
+    bool seen_audio_ = false;
+    bool catching_up_ = false;
 };
 
 } // namespace fireplay
