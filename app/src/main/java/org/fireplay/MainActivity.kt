@@ -14,25 +14,17 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.TextView
 import java.util.Locale
 
 class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: SurfaceView
     private var splash: View? = null
-    private lateinit var playbackMode: TextView
     private var displayModes = ""
-    private val updateMode = object : Runnable {
+    private val reportDisplay = object : Runnable {
         override fun run() {
-            val mode = nativePlayoutMode()
-            playbackMode.visibility = if (mode == '\u0000') View.GONE else View.VISIBLE
-            if (mode != '\u0000') {
-                val label = mode.toString()
-                if (playbackMode.text != label) playbackMode.text = label
-                nativeReportDisplay(windowManager.defaultDisplay.refreshRate, displayModes)
-            }
-            mainHandler.postDelayed(this, 200)
+            nativeReportDisplay(windowManager.defaultDisplay.refreshRate, displayModes)
+            mainHandler.postDelayed(this, 1000)
         }
     }
 
@@ -44,7 +36,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         @JvmStatic external fun nativeStart(name: String, airplayPort: Int, raopPort: Int, mac: String, pi: String, keyFile: String): Int
         @JvmStatic external fun nativeStop()
         @JvmStatic external fun nativeSetSurface(surface: Surface?)
-        @JvmStatic external fun nativePlayoutMode(): Char
         @JvmStatic external fun nativeReportDisplay(refreshRate: Float, modes: String)
         @JvmStatic external fun nativeGetTxtRecordsAirplay(): Map<String, String>
         @JvmStatic external fun nativeGetTxtRecordsRaop(): Map<String, String>
@@ -87,7 +78,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         setContentView(R.layout.activity_main)
         surfaceView = findViewById(R.id.surface)
         splash = findViewById(R.id.splash)
-        playbackMode = findViewById(R.id.playbackMode)
         surfaceView.holder.addCallback(this)
         instance = this
         appContext = applicationContext
@@ -109,11 +99,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         displayModes = windowManager.defaultDisplay.supportedModes.joinToString(",") {
             String.format(Locale.ROOT, "%dx%d@%.3f", it.physicalWidth, it.physicalHeight, it.refreshRate)
         }
-        mainHandler.post(updateMode)
+        mainHandler.post(reportDisplay)
     }
 
     override fun onStop() {
-        mainHandler.removeCallbacks(updateMode)
+        mainHandler.removeCallbacks(reportDisplay)
         super.onStop()
     }
 

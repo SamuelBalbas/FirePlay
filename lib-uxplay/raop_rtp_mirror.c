@@ -17,6 +17,7 @@
 
 #include "raop_rtp_mirror.h"
 #include "mirror_packet.h"
+#include "fireplay_diagnostic.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -879,6 +880,7 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
         return false;
     }
     *mirror_data_lport = raop_rtp_mirror->mirror_data_lport;
+    fireplay_diagnostic_event("mirror_started");
     if (raop_rtp_mirror->callbacks.mirror_video_running) {
         raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, true);
     }

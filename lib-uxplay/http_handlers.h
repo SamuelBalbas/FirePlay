@@ -64,7 +64,7 @@ http_handler_server_info(raop_conn_t *conn, http_request_t *request, http_respon
      * 6. (unknown)
      * 9. audio supported.
      */
-    plist_t features_node = plist_new_uint(0x27F); 
+    plist_t features_node = plist_new_uint(0x26E);  /* Direct video and HLS are disabled. */
     plist_dict_set_item(r_node, "features", features_node);
 
     plist_t mac_address_node = plist_new_string(hw_addr);

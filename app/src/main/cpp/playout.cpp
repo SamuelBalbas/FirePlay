@@ -20,8 +20,6 @@ namespace fireplay::playout {
 namespace {
 
 constexpr int64_t kDelay = FIREPLAY_BUFFER_MS * kMs;
-constexpr int64_t kModeDuration = 20 * kSecond;
-constexpr int64_t kWarmup = 2 * kSecond;
 constexpr int64_t kVideoLead = 250 * kMs;
 constexpr int64_t kAudioDecodeLead = 35 * kMs;
 constexpr size_t kAudioBytes = 4 * 1024 * 1024;
@@ -32,7 +30,6 @@ CompressedQueue audio_queue(4 * kSecond, kAudioBytes, false);
 std::atomic<bool> video_running{false};
 std::atomic<bool> audio_running{false};
 std::atomic<bool> screen_audio{false};
-std::atomic<int64_t> epoch_ns{0};
 std::atomic<int64_t> audio_lead_ns{0};
 std::atomic<int64_t> audio_error_ns{0};
 std::atomic<int64_t> video_follow_ns{0};
@@ -87,17 +84,7 @@ struct Measurements {
 std::mutex metrics_mutex;
 Measurements metrics;
 bool display_recorded = false;
-int64_t last_clip_window = -1;
 Threads threads;
-
-int64_t elapsed(int64_t now) {
-    const auto epoch = epoch_ns.load();
-    return epoch ? std::max<int64_t>(0, now - epoch) : 0;
-}
-
-char mode_at(int64_t time) {
-    return (elapsed(time) / kModeDuration) % 2 ? 'B' : 'A';
-}
 
 void audio_loop() {
     CompressedUnit unit;
@@ -144,9 +131,7 @@ void start_video() {
         std::lock_guard<std::mutex> lock(metrics_mutex);
         display_recorded = false;
         metrics.source = metrics.arrival = metrics.target = {};
-        last_clip_window = -1;
     }
-    epoch_ns = 0;
     video_follow_ns = 0;
     video_queue.start();
     video_running = true;
@@ -209,14 +194,12 @@ void enqueue_video(const uint8_t *data, size_t size, MediaTime time) {
     {
         std::lock_guard<std::mutex> lock(video_mapping.mutex);
         deadline = video_mapping.clock.map(time, kDelay, 33333333);
-        int64_t empty = 0;
-        epoch_ns.compare_exchange_strong(empty, deadline.at);
         const auto audio_ns = audio_sample_ns.load();
         const bool valid_audio = audio_active() && audio_ns && time.arrival - audio_ns < kSecond;
         const auto drift_ns = video_mapping.follower.step(valid_audio, audio_error_ns.load());
         video_follow_ns = drift_ns;
         if (deadline.reanchored) video_mapping.cadence.reset();
-        deadline.at = video_mapping.cadence.target(time.remote, deadline.at, mode_at(deadline.at) == 'B') +
+        deadline.at = video_mapping.cadence.target(time.remote, deadline.at, true) +
                       drift_ns;
         if (video_mapping.last_target) deadline.at = std::max(deadline.at, video_mapping.last_target + kMs);
         video_mapping.last_target = deadline.at;
@@ -236,17 +219,9 @@ void enqueue_video(const uint8_t *data, size_t size, MediaTime time) {
         ++metrics.arrival_late;
         metrics.arrival_late_max_us = std::max(metrics.arrival_late_max_us, (time.arrival - deadline.at) / 1000);
     }
-    const auto phase = elapsed(deadline.at);
-    const auto clip_window = phase / kModeDuration;
-    if (clip_window != last_clip_window) {
-        metrics.source.last = metrics.arrival.last = metrics.target.last = 0;
-        last_clip_window = clip_window;
-    }
-    if (phase % kModeDuration >= kWarmup) {
-        metrics.source.add(time.remote);
-        metrics.arrival.add(time.arrival);
-        metrics.target.add(deadline.at);
-    }
+    metrics.source.add(time.remote);
+    metrics.arrival.add(time.arrival);
+    metrics.target.add(deadline.at);
 }
 
 bool wait_audio(int64_t deadline_ns) {
@@ -275,8 +250,6 @@ void output(int64_t target_ns, int64_t now_ns, bool omitted) {
     std::lock_guard<std::mutex> lock(metrics_mutex);
     if (now_ns > target_ns) ++metrics.late;
     if (omitted) ++metrics.omitted;
-    const auto phase = elapsed(target_ns);
-    if (phase % kModeDuration < kWarmup) return;
     const auto margin_us = (target_ns - now_ns) / 1000;
     metrics.margin_sum_us += margin_us;
     metrics.margin_min_us = metrics.margin_count ? std::min(metrics.margin_min_us, margin_us) : margin_us;
@@ -290,7 +263,7 @@ void video_paused() {
     video_mapping.cadence.reset();
 }
 
-char mode() { return mode_at(fireplay_stats::monotonic_ns()); }
+char mode() { return 'B'; }
 int64_t display_lead_ns() { return display_lead.load(); }
 
 void display_information(float refresh_rate, const char *modes) {
@@ -303,7 +276,7 @@ void display_information(float refresh_rate, const char *modes) {
     char line[1536];
     const int size = std::snprintf(line, sizeof(line), "mode=%c kind=display hz=%.3f modes=%s",
                                    mode(), refresh_rate, modes);
-    const char *fallback = mode() == 'A' ? "mode=A kind=display truncated=1" : "mode=B kind=display truncated=1";
+    const char *fallback = "mode=B kind=display truncated=1";
     __android_log_write(ANDROID_LOG_INFO, kTag, size >= 0 && static_cast<size_t>(size) < sizeof(line)
                                               ? line : fallback);
 }
@@ -321,13 +294,12 @@ void report(bool final) {
     const auto video = video_queue.depth();
     const auto audio = audio_queue.depth();
     const auto now = fireplay_stats::monotonic_ns();
-    const auto phase = elapsed(now);
     const auto source = current.source.buckets;
     const auto arrival = current.arrival.buckets;
     const auto target = current.target.buckets;
     char line[1536];
     const auto size = std::snprintf(line, sizeof(line),
-        "mode=%c kind=playout compare=%d max_fps=%d delay_ms=%d"
+        "mode=B kind=playout max_fps=%d delay_ms=%d"
         " stamp_hist=%u,%u,%u,%u,%u,%u arrival_hist=%u,%u,%u,%u,%u,%u target_hist=%u,%u,%u,%u,%u,%u"
         " vb_ms=%" PRId64 " vb_bytes=%zu ab_ms=%" PRId64 " ab_bytes=%zu"
         " waits=%" PRIu64 " wait_us=%" PRIu64 " v_flush=%" PRIu64 " a_flush=%" PRIu64
@@ -336,7 +308,7 @@ void report(bool final) {
         " margin_mean_us=%" PRId64 " margin_min_us=%" PRId64 " reanchors=%" PRIu64 " unordered=%" PRIu64
         " audio_error_us=%" PRId64 " video_follow_us=%" PRId64 " av_estimate_us=%" PRId64
         " audio_timestamp=%d%s",
-        mode_at(now), static_cast<int>(phase % kModeDuration >= kWarmup), FIREPLAY_MAX_FPS, FIREPLAY_BUFFER_MS,
+        FIREPLAY_MAX_FPS, FIREPLAY_BUFFER_MS,
         source[0], source[1], source[2], source[3], source[4], source[5],
         arrival[0], arrival[1], arrival[2], arrival[3], arrival[4], arrival[5],
         target[0], target[1], target[2], target[3], target[4], target[5],
@@ -349,7 +321,7 @@ void report(bool final) {
         video_follow_ns.load() / 1000, (audio_error_ns.load() - video_follow_ns.load()) / 1000,
         static_cast<int>(audio_active() && audio_sample_ns.load() && now - audio_sample_ns.load() < kSecond),
         final ? " final=1" : "");
-    const char *fallback = mode_at(now) == 'A' ? "mode=A kind=playout truncated=1" : "mode=B kind=playout truncated=1";
+    const char *fallback = "mode=B kind=playout truncated=1";
     __android_log_write(ANDROID_LOG_INFO, kTag, size >= 0 && static_cast<size_t>(size) < sizeof(line)
                                               ? line : fallback);
 }

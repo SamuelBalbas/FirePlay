@@ -23,6 +23,7 @@
 struct http_response_s {
     int complete;
     int disconnect;
+    int status;
 
     char *data;
     int buffer_size;
@@ -73,6 +74,7 @@ http_response_init(http_response_t *response, const char *protocol, int code, co
 {
     assert(response);
     response->data_length = 0;    /* can be used to reinitialize a previously-initialized response */
+    response->status = code;
     char codestr[4] = {0};
 
     assert(code >= 100 && code < 1000);
@@ -88,6 +90,10 @@ http_response_init(http_response_t *response, const char *protocol, int code, co
     http_response_add_data(response, " ", 1);
     http_response_add_data(response, message, strlen(message));
     http_response_add_data(response, "\r\n", 2);
+}
+
+int http_response_get_status(const http_response_t *response) {
+    return response ? response->status : 0;
 }
 
 void

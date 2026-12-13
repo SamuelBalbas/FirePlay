@@ -139,7 +139,11 @@ raop_handler_info(raop_conn_t *conn,
     plist_t name_node = plist_new_string(name);
     plist_dict_set_item(res_node, "name", name_node);
 
+#ifdef __ANDROID__
+    plist_t pi_node = plist_new_string(fireplay_dnssd_get_pi(raop->dnssd));
+#else
     plist_t pi_node = plist_new_string(AIRPLAY_PI);
+#endif
     plist_dict_set_item(res_node, "pi", pi_node);
 
     plist_t vv_node = plist_new_uint(strtol(AIRPLAY_VV, NULL, 10));
@@ -948,6 +952,7 @@ raop_handler_setup(raop_conn_t *conn,
 
             switch (type) {
             case 110: {
+                fireplay_diagnostic_event("setup_110");
                 // Mirroring
                 raop_destroy_airplay_video(raop, -1);  //cleanup any hls data still present when mirror video starts
                 unsigned short dport = raop->mirror_data_lport;
@@ -979,6 +984,7 @@ raop_handler_setup(raop_conn_t *conn,
                 break;
                 }
             case 96: {
+                fireplay_diagnostic_event("setup_96");
                 // Audio
                 unsigned short cport = raop->control_lport, dport = raop->data_lport; 
                 unsigned short remote_cport = 0;

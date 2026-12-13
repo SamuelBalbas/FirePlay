@@ -16,6 +16,7 @@
 
 struct dnssd_s {
     char name[256];
+    char pi[37];
     char hw_addr[6];
     int hw_addr_len;
     uint64_t features;
@@ -45,7 +46,7 @@ static void hwaddr_to_airplay(const char *hw, int hwlen, char *out) {
     int o = 0;
     for (int i = 0; i < hwlen; i++) {
         if (i) out[o++] = ':';
-        sprintf(out + o, "%02X", (unsigned char)hw[i]); o += 2;
+        sprintf(out + o, "%02x", (unsigned char)hw[i]); o += 2;
     }
     out[o] = 0;
 }
@@ -72,7 +73,7 @@ static void rebuild_txt_records(dnssd_t *d) {
     txt_append(d->airplay_txt, &d->airplay_txt_len, "flags",     "0x4");
     txt_append(d->airplay_txt, &d->airplay_txt_len, "model",     "AppleTV3,2");
     txt_append(d->airplay_txt, &d->airplay_txt_len, "pk",        d->pk ? d->pk : "");
-    txt_append(d->airplay_txt, &d->airplay_txt_len, "pi",        "2e388006-13ba-4041-9a67-25dd4a43d536");
+    txt_append(d->airplay_txt, &d->airplay_txt_len, "pi",        d->pi);
     txt_append(d->airplay_txt, &d->airplay_txt_len, "pw",        "false");
     txt_append(d->airplay_txt, &d->airplay_txt_len, "srcvers",   "220.68");
     txt_append(d->airplay_txt, &d->airplay_txt_len, "vv",        "2");
@@ -124,6 +125,11 @@ void dnssd_unregister_airplay(dnssd_t *d)                      { (void)d; }
 const char *dnssd_get_raop_txt(dnssd_t *d, int *length)        { if (length) *length = d->raop_txt_len; return (const char*)d->raop_txt; }
 const char *dnssd_get_airplay_txt(dnssd_t *d, int *length)     { if (length) *length = d->airplay_txt_len; return (const char*)d->airplay_txt; }
 const char *dnssd_get_name(dnssd_t *d, int *length)            { if (length) *length = (int)strlen(d->name); return d->name; }
+const char *fireplay_dnssd_get_pi(dnssd_t *d) { return d->pi; }
+void fireplay_dnssd_set_pi(dnssd_t *d, const char *pi) {
+    snprintf(d->pi, sizeof(d->pi), "%s", pi);
+    rebuild_txt_records(d);
+}
 const char *dnssd_get_hw_addr(dnssd_t *d, int *length)         { if (length) *length = d->hw_addr_len; return d->hw_addr; }
 void  dnssd_set_airplay_features(dnssd_t *d, int bit, int val) {
     if (val) d->features |=  ((uint64_t)1 << bit);

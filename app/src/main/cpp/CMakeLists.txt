@@ -50,7 +50,7 @@ target_include_directories(playfair PUBLIC ${LIB_UXPLAY}/playfair)
 target_include_directories(playfair PRIVATE ${KDAB_OPENSSL}/ssl_3/include)
 
 # UxPlay protocol library — all lib/*.c except dnssd.c (replaced by stub).
-file(GLOB UXPLAY_SRC ${LIB_UXPLAY}/*.c)
+file(GLOB UXPLAY_SRC CONFIGURE_DEPENDS ${LIB_UXPLAY}/*.c)
 list(REMOVE_ITEM UXPLAY_SRC ${LIB_UXPLAY}/dnssd.c)
 list(REMOVE_ITEM UXPLAY_SRC ${LIB_UXPLAY}/fairplay_playfair.c)
 add_library(airplay STATIC

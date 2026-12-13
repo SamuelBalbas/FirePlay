@@ -27,8 +27,6 @@ class FirePlayService : Service() {
         private const val NOTIF_ID = 1
         const val AIRPLAY_PORT = 7000
         const val RAOP_PORT = 7000
-        var deviceMac = "00:15:5d:62:9a:dd"
-        var devicePi = "00000000-0000-0000-0000-000000000000"
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -43,38 +41,29 @@ class FirePlayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!started) {
-            started = true
-            generateDeviceId()
-            Thread { startJmdns() }.start()
-            val keyFile = filesDir.resolve("airplay.key").absolutePath
-            MainActivity.nativeStart("FirePlay", AIRPLAY_PORT, RAOP_PORT, deviceMac, devicePi, keyFile)
+            val identity = loadIdentity() ?: return START_STICKY
+            val keyFile = filesDir.resolve(identity.keyName()).absolutePath
+            started = MainActivity.nativeStart(ReceiverIdentity.NAME, AIRPLAY_PORT, RAOP_PORT,
+                identity.mac, identity.pi, keyFile) >= 0
+            if (started) Thread { startJmdns(identity) }.start()
         }
         return START_STICKY
     }
 
-    private fun generateDeviceId() {
+    private fun loadIdentity(): ReceiverIdentity? {
         val prefs = getSharedPreferences("fireplay", MODE_PRIVATE)
-        if (!prefs.contains("pi")) {
-            prefs.edit()
-                .putString("pi", java.util.UUID.randomUUID().toString())
-                .apply()
+        return try {
+            ReceiverIdentity.load(object : ReceiverIdentity.Store {
+                override fun get(key: String) = prefs.getString(key, null)
+                override fun save(mac: String, pi: String) = prefs.edit()
+                    .putString(ReceiverIdentity.MAC_KEY, mac)
+                    .putString(ReceiverIdentity.PI_KEY, pi)
+                    .commit()
+            })
+        } catch (_: IllegalStateException) {
+            Log.e(TAG, "Could not persist receiver identity")
+            null
         }
-        devicePi = prefs.getString("pi", "")!!
-        deviceMac = getWifiMac()
-        Log.i(TAG, "service: deviceMac=$deviceMac pi=$devicePi")
-    }
-
-    private fun getWifiMac(): String {
-        try {
-            val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
-            while (interfaces.hasMoreElements()) {
-                val nic = interfaces.nextElement()
-                if (nic.name != "wlan0") continue
-                val mac = nic.hardwareAddress ?: continue
-                return mac.joinToString(":") { "%02x".format(it) }
-            }
-        } catch (_: Exception) {}
-        return "00:15:5d:62:9a:dd"
     }
 
     override fun onDestroy() {
@@ -125,7 +114,7 @@ class FirePlayService : Service() {
         Log.i(TAG, "service: MulticastLock acquired")
     }
 
-    private fun startJmdns() {
+    private fun startJmdns(identity: ReceiverIdentity) {
         try {
             val addr = pickLanAddress()
             Log.i(TAG, "service: jmDNS binding to $addr")
@@ -136,9 +125,9 @@ class FirePlayService : Service() {
             val raopTxt = MainActivity.nativeGetTxtRecordsRaop()
 
             j.registerService(JmdnsServiceInfo.create(
-                "_airplay._tcp.local.", "FirePlay", AIRPLAY_PORT, 0, 0, airplayTxt))
+                "_airplay._tcp.local.", ReceiverIdentity.NAME, AIRPLAY_PORT, 0, 0, airplayTxt))
             j.registerService(JmdnsServiceInfo.create(
-                "_raop._tcp.local.", "00155D629ADD@FirePlay", RAOP_PORT, 0, 0, raopTxt))
+                "_raop._tcp.local.", identity.raopName(), RAOP_PORT, 0, 0, raopTxt))
 
             Log.i(TAG, "service: jmDNS registered both services")
         } catch (t: Throwable) {

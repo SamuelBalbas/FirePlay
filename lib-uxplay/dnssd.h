@@ -52,6 +52,11 @@ DNSSD_API const char *dnssd_get_pk(dnssd_t *dnssd, int *length);
 
 DNSSD_API void dnssd_destroy(dnssd_t *dnssd);
 
+#ifdef __ANDROID__
+const char *fireplay_dnssd_get_pi(dnssd_t *dnssd);
+void fireplay_dnssd_set_pi(dnssd_t *dnssd, const char *pi);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

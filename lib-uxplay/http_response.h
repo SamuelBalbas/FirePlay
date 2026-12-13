@@ -30,6 +30,7 @@ void http_response_finish(http_response_t *response, const char *data, int datal
 
 void http_response_set_disconnect(http_response_t *response, int disconnect);
 int http_response_get_disconnect(http_response_t *response);
+int http_response_get_status(const http_response_t *response);
 
 const char *http_response_get_data(http_response_t *response, int *datalen);
 

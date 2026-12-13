@@ -28,6 +28,7 @@
 #include "compat.h"
 #include "logger.h"
 #include "utils.h"
+#include "fireplay_diagnostic.h"
 
 static const char *typename[] = {
     [CONNECTION_TYPE_UNKNOWN] = "Unknown",
@@ -591,6 +592,8 @@ httpd_thread(void *arg)
                                connection->socket_fd, i, method, url, protocol);
                 }
                 httpd->callbacks.conn_request(connection->user_data, connection->request, &response);
+                fireplay_diagnostic_request(http_request_get_method(connection->request),
+                    http_request_get_url(connection->request), http_response_get_status(response));
                 http_request_destroy(connection->request);
                 connection->request = NULL;
 
